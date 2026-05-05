@@ -152,6 +152,13 @@ private:
     std::string frame_id;
   };
 
+  struct GripperTarget
+  {
+    double position{0.0};
+    double object_width_m{0.0};
+    bool measured{false};
+  };
+
   void readParameters()
   {
     bbox_topic_ = declare_parameter<std::string>("bbox_topic", "/target/tracked_bbox");
@@ -205,6 +212,21 @@ private:
     gripper_open_position_ = declare_parameter<double>("gripper_open_position", 0.025);
     gripper_close_position_ = declare_parameter<double>("gripper_close_position", -0.015);
     gripper_max_effort_ = declare_parameter<double>("gripper_max_effort", -1.0);
+    gripper_width_control_enabled_ = declare_parameter<bool>("gripper_width_control_enabled", true);
+    gripper_fallback_object_width_m_ =
+      declare_parameter<double>("gripper_fallback_object_width_m", 0.06);
+    gripper_finger_home_half_gap_m_ =
+      declare_parameter<double>("gripper_finger_home_half_gap_m", 0.021);
+    gripper_pre_grasp_clearance_m_ =
+      declare_parameter<double>("gripper_pre_grasp_clearance_m", 0.012);
+    gripper_grasp_compression_m_ =
+      declare_parameter<double>("gripper_grasp_compression_m", 0.002);
+    gripper_min_position_ = declare_parameter<double>("gripper_min_position", -0.010);
+    gripper_max_position_ = declare_parameter<double>("gripper_max_position", 0.019);
+    gripper_min_measured_object_width_m_ =
+      declare_parameter<double>("gripper_min_measured_object_width_m", 0.01);
+    gripper_max_measured_object_width_m_ =
+      declare_parameter<double>("gripper_max_measured_object_width_m", 0.08);
 
     command_rate_hz_ = std::max(1.0, command_rate_hz_);
     max_linear_speed_ = std::max(0.0, max_linear_speed_);
@@ -217,6 +239,20 @@ private:
     eef_depth_tolerance_m_ = std::max(0.001, eef_depth_tolerance_m_);
     eef_refine_max_linear_speed_ = std::max(0.0, eef_refine_max_linear_speed_);
     cargo_sequence_next_ = std::max(1, cargo_sequence_next_);
+    if (gripper_min_position_ > gripper_max_position_) {
+      std::swap(gripper_min_position_, gripper_max_position_);
+    }
+    if (gripper_min_measured_object_width_m_ > gripper_max_measured_object_width_m_) {
+      std::swap(gripper_min_measured_object_width_m_, gripper_max_measured_object_width_m_);
+    }
+    gripper_open_position_ = clampValue(
+      gripper_open_position_, gripper_min_position_, gripper_max_position_);
+    gripper_close_position_ = clampValue(
+      gripper_close_position_, gripper_min_position_, gripper_max_position_);
+    gripper_fallback_object_width_m_ = std::max(0.0, gripper_fallback_object_width_m_);
+    gripper_finger_home_half_gap_m_ = std::max(0.0, gripper_finger_home_half_gap_m_);
+    gripper_pre_grasp_clearance_m_ = std::max(0.0, gripper_pre_grasp_clearance_m_);
+    gripper_grasp_compression_m_ = std::max(0.0, gripper_grasp_compression_m_);
   }
 
   void onBbox(const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg)
@@ -320,7 +356,7 @@ private:
     assignCargoId();
     publishCargoEvent("assigned", true);
     if (open_gripper_on_start_) {
-      sendGripper(gripper_open_position_);
+      sendGripperOpenForObject();
       open_sent_ = true;
     }
     if (start_servo_on_start_) {
@@ -395,13 +431,13 @@ private:
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
         if (close_gripper_on_arrival_ && !close_sent_) {
-          sendGripper(gripper_close_position_);
+          sendGripperGraspForObject();
           close_sent_ = true;
           publishCargoEvent("picked", true);
         }
         done_ = true;
         active_ = false;
-        publishStatus("grasp target reached; gripper close command sent", true);
+        publishStatus("grasp target reached; width-aware gripper command sent", true);
       } else {
         publishStatus("holding near target before closing");
       }
@@ -469,6 +505,7 @@ private:
     const double lateral_m = err_u_px * z_m / info.fx;
     const double vertical_m = err_v_px * z_m / info.fy;
     const double depth_error_m = object_in_eef_camera.point.z - eef_final_depth_m_;
+    rememberMeasuredObjectWidth(bbox.width * object_in_eef_camera.point.z / info.fx);
 
     const bool centered =
       std::abs(err_u_px) <= eef_center_tolerance_px_ &&
@@ -480,13 +517,13 @@ private:
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
         if (close_gripper_on_arrival_ && !close_sent_) {
-          sendGripper(gripper_close_position_);
+          sendGripperGraspForObject();
           close_sent_ = true;
           publishCargoEvent("picked", true);
         }
         done_ = true;
         active_ = false;
-        publishStatus("eef camera refined grasp reached; gripper close command sent", true);
+        publishStatus("eef camera refined grasp reached; width-aware gripper command sent", true);
       } else {
         publishStatus("eef camera aligned; holding before closing");
       }
@@ -540,6 +577,7 @@ private:
     if (!depth_m) {
       return std::nullopt;
     }
+    rememberMeasuredObjectWidth(bbox.width * (*depth_m) / info.fx);
 
     geometry_msgs::msg::PointStamped object_camera;
     object_camera.header.stamp = depth->header.stamp;
@@ -624,8 +662,87 @@ private:
     return std::nullopt;
   }
 
+  void rememberMeasuredObjectWidth(double width_m)
+  {
+    if (!std::isfinite(width_m) ||
+        width_m < gripper_min_measured_object_width_m_ ||
+        width_m > gripper_max_measured_object_width_m_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ignoring object width estimate %.3f m outside [%.3f, %.3f] m",
+        width_m, gripper_min_measured_object_width_m_, gripper_max_measured_object_width_m_);
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    latest_object_width_m_ = width_m;
+  }
+
+  double gripperPositionForGap(double gap_m) const
+  {
+    const double joint_position =
+      0.5 * std::max(0.0, gap_m) - gripper_finger_home_half_gap_m_;
+    return clampValue(joint_position, gripper_min_position_, gripper_max_position_);
+  }
+
+  GripperTarget makeGripperTarget(bool open)
+  {
+    if (!gripper_width_control_enabled_) {
+      return GripperTarget{
+        open ? gripper_open_position_ : gripper_close_position_,
+        0.0,
+        false};
+    }
+
+    std::optional<double> measured_width;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      measured_width = latest_object_width_m_;
+    }
+
+    const double object_width_m =
+      measured_width.value_or(gripper_fallback_object_width_m_);
+    const double target_gap_m = open ?
+      object_width_m + gripper_pre_grasp_clearance_m_ :
+      std::max(0.0, object_width_m - gripper_grasp_compression_m_);
+
+    return GripperTarget{
+      gripperPositionForGap(target_gap_m),
+      object_width_m,
+      measured_width.has_value()};
+  }
+
+  void sendGripperOpenForObject()
+  {
+    const auto target = makeGripperTarget(true);
+    if (gripper_width_control_enabled_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "gripper open target: object_width=%.3f m (%s), position=%.4f m",
+        target.object_width_m,
+        target.measured ? "measured" : "fallback",
+        target.position);
+    }
+    sendGripper(target.position);
+  }
+
+  void sendGripperGraspForObject()
+  {
+    const auto target = makeGripperTarget(false);
+    if (gripper_width_control_enabled_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "gripper grasp target: object_width=%.3f m (%s), position=%.4f m",
+        target.object_width_m,
+        target.measured ? "measured" : "fallback",
+        target.position);
+    }
+    sendGripper(target.position);
+  }
+
   void sendGripper(double position)
   {
+    position = clampValue(position, gripper_min_position_, gripper_max_position_);
     if (!gripper_client_->wait_for_action_server(std::chrono::milliseconds(100))) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 1000,
@@ -768,6 +885,15 @@ private:
   double gripper_open_position_{0.025};
   double gripper_close_position_{-0.015};
   double gripper_max_effort_{-1.0};
+  bool gripper_width_control_enabled_{true};
+  double gripper_fallback_object_width_m_{0.06};
+  double gripper_finger_home_half_gap_m_{0.021};
+  double gripper_pre_grasp_clearance_m_{0.012};
+  double gripper_grasp_compression_m_{0.002};
+  double gripper_min_position_{-0.010};
+  double gripper_max_position_{0.019};
+  double gripper_min_measured_object_width_m_{0.01};
+  double gripper_max_measured_object_width_m_{0.08};
   int cargo_sequence_next_{1};
   std::string current_cargo_id_;
 
@@ -795,6 +921,7 @@ private:
   std::optional<Bbox> latest_eef_bbox_;
   std::optional<CameraInfo> latest_camera_info_;
   std::optional<CameraInfo> latest_eef_camera_info_;
+  std::optional<double> latest_object_width_m_;
   sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
 
   bool active_{false};
