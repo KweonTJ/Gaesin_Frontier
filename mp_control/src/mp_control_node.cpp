@@ -60,15 +60,19 @@ public:
 
     const auto sensor_qos = rclcpp::SensorDataQoS();
     const auto default_qos = rclcpp::QoS(rclcpp::KeepLast(10));
+    const auto init_bbox_qos =
+      rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     const auto status_qos = rclcpp::QoS(rclcpp::KeepLast(10)).reliable().transient_local();
     const auto current_id_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
 
     bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
       bbox_topic_, default_qos,
       [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onBbox(msg); });
-    init_bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
-      fallback_bbox_topic_, default_qos,
-      [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onBbox(msg); });
+    if (use_fallback_bbox_for_control_ && !fallback_bbox_topic_.empty()) {
+      init_bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
+        fallback_bbox_topic_, init_bbox_qos,
+        [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onBbox(msg); });
+    }
     eef_bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
       eef_bbox_topic_, default_qos,
       [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onEefBbox(msg); });
@@ -101,6 +105,8 @@ public:
     cargo_event_pub_ = create_publisher<std_msgs::msg::String>(cargo_event_topic_, default_qos);
     cargo_current_id_pub_ =
       create_publisher<std_msgs::msg::String>(cargo_current_id_topic_, current_id_qos);
+    eef_init_bbox_pub_ =
+      create_publisher<std_msgs::msg::Float32MultiArray>(eef_init_bbox_topic_, default_qos);
     gripper_client_ = rclcpp_action::create_client<GripperCommand>(this, gripper_action_name_);
     servo_start_client_ = create_client<Trigger>("/servo_node/start_servo");
 
@@ -164,6 +170,7 @@ private:
     bbox_topic_ = declare_parameter<std::string>("bbox_topic", "/target/tracked_bbox");
     fallback_bbox_topic_ = declare_parameter<std::string>("fallback_bbox_topic", "/target/init_bbox");
     eef_bbox_topic_ = declare_parameter<std::string>("eef_bbox_topic", "/target/eef_tracked_bbox");
+    eef_init_bbox_topic_ = declare_parameter<std::string>("eef_init_bbox_topic", "/target/eef_init_bbox");
     depth_topic_ = declare_parameter<std::string>("depth_topic", "/camera/depth/image_raw");
     camera_info_topic_ = declare_parameter<std::string>("camera_info_topic", "/camera/color/camera_info");
     eef_camera_info_topic_ = declare_parameter<std::string>("eef_camera_info_topic", "/eef_camera/camera_info");
@@ -182,13 +189,26 @@ private:
     camera_frame_override_ = declare_parameter<std::string>("camera_frame_override", "");
     eef_camera_frame_override_ =
       declare_parameter<std::string>("eef_camera_frame_override", "eef_usb_camera_optical_frame");
+    allow_eef_camera_info_fallback_ =
+      declare_parameter<bool>("allow_eef_camera_info_fallback", true);
+    eef_camera_fallback_width_px_ =
+      declare_parameter<int>("eef_camera_fallback_width_px", 640);
+    eef_camera_fallback_height_px_ =
+      declare_parameter<int>("eef_camera_fallback_height_px", 480);
+    eef_camera_fallback_fx_ = declare_parameter<double>("eef_camera_fallback_fx", 554.0);
+    eef_camera_fallback_fy_ = declare_parameter<double>("eef_camera_fallback_fy", 554.0);
 
     auto_start_ = declare_parameter<bool>("auto_start", false);
     auto_start_on_bbox_ = declare_parameter<bool>("auto_start_on_bbox", false);
+    use_fallback_bbox_for_control_ =
+      declare_parameter<bool>("use_fallback_bbox_for_control", false);
     start_servo_on_start_ = declare_parameter<bool>("start_servo_on_start", true);
     open_gripper_on_start_ = declare_parameter<bool>("open_gripper_on_start", true);
     close_gripper_on_arrival_ = declare_parameter<bool>("close_gripper_on_arrival", true);
     use_eef_refinement_ = declare_parameter<bool>("use_eef_refinement", true);
+    wait_for_base_approach_ = declare_parameter<bool>("wait_for_base_approach", false);
+    auto_init_eef_tracker_from_object_ =
+      declare_parameter<bool>("auto_init_eef_tracker_from_object", true);
     command_rate_hz_ = declare_parameter<double>("command_rate_hz", 20.0);
     max_target_age_s_ = declare_parameter<double>("max_target_age_s", 0.6);
     linear_gain_ = declare_parameter<double>("linear_gain", 0.9);
@@ -203,6 +223,14 @@ private:
     grasp_offset_y_ = declare_parameter<double>("grasp_offset_y", 0.0);
     grasp_offset_z_ = declare_parameter<double>("grasp_offset_z", 0.0);
     eef_refinement_switch_distance_m_ = declare_parameter<double>("eef_refinement_switch_distance_m", 0.12);
+    arm_start_max_error_m_ = declare_parameter<double>("arm_start_max_error_m", 0.40);
+    arm_start_max_object_x_m_ = declare_parameter<double>("arm_start_max_object_x_m", 0.60);
+    object_height_m_ = declare_parameter<double>("object_height_m", 0.10);
+    eef_init_bbox_min_size_px_ = declare_parameter<double>("eef_init_bbox_min_size_px", 32.0);
+    eef_init_bbox_max_size_px_ = declare_parameter<double>("eef_init_bbox_max_size_px", 180.0);
+    eef_init_bbox_padding_scale_ = declare_parameter<double>("eef_init_bbox_padding_scale", 1.6);
+    eef_init_bbox_republish_period_s_ =
+      declare_parameter<double>("eef_init_bbox_republish_period_s", 0.5);
     eef_final_depth_m_ = declare_parameter<double>("eef_final_depth_m", 0.08);
     eef_center_tolerance_px_ = declare_parameter<double>("eef_center_tolerance_px", 18.0);
     eef_depth_tolerance_m_ = declare_parameter<double>("eef_depth_tolerance_m", 0.018);
@@ -234,6 +262,13 @@ private:
     close_after_stable_cycles_ = std::max(1, close_after_stable_cycles_);
     depth_roi_radius_px_ = std::max(0, depth_roi_radius_px_);
     eef_refinement_switch_distance_m_ = std::max(0.01, eef_refinement_switch_distance_m_);
+    arm_start_max_error_m_ = std::max(0.05, arm_start_max_error_m_);
+    arm_start_max_object_x_m_ = std::max(0.05, arm_start_max_object_x_m_);
+    object_height_m_ = std::max(0.01, object_height_m_);
+    eef_init_bbox_min_size_px_ = std::max(2.0, eef_init_bbox_min_size_px_);
+    eef_init_bbox_max_size_px_ = std::max(eef_init_bbox_min_size_px_, eef_init_bbox_max_size_px_);
+    eef_init_bbox_padding_scale_ = std::max(1.0, eef_init_bbox_padding_scale_);
+    eef_init_bbox_republish_period_s_ = std::max(0.1, eef_init_bbox_republish_period_s_);
     eef_final_depth_m_ = std::max(0.0, eef_final_depth_m_);
     eef_center_tolerance_px_ = std::max(1.0, eef_center_tolerance_px_);
     eef_depth_tolerance_m_ = std::max(0.001, eef_depth_tolerance_m_);
@@ -245,6 +280,10 @@ private:
     if (gripper_min_measured_object_width_m_ > gripper_max_measured_object_width_m_) {
       std::swap(gripper_min_measured_object_width_m_, gripper_max_measured_object_width_m_);
     }
+    eef_camera_fallback_width_px_ = std::max(1, eef_camera_fallback_width_px_);
+    eef_camera_fallback_height_px_ = std::max(1, eef_camera_fallback_height_px_);
+    eef_camera_fallback_fx_ = std::max(1.0, eef_camera_fallback_fx_);
+    eef_camera_fallback_fy_ = std::max(1.0, eef_camera_fallback_fy_);
     gripper_open_position_ = clampValue(
       gripper_open_position_, gripper_min_position_, gripper_max_position_);
     gripper_close_position_ = clampValue(
@@ -382,10 +421,11 @@ private:
       return;
     }
 
-    const auto maybe_object = estimateObjectPoint();
+    std::string object_block_reason;
+    const auto maybe_object = estimateObjectPoint(&object_block_reason);
     if (!maybe_object) {
       publishStop();
-      publishStatus("waiting for bbox, depth, camera info, or TF");
+      publishStatus("waiting for " + object_block_reason);
       return;
     }
 
@@ -418,7 +458,21 @@ private:
     const double err_z = goal_z - eef_z;
     const double err_norm = vectorNorm(err_x, err_y, err_z);
 
+    if (wait_for_base_approach_ &&
+        (err_norm > arm_start_max_error_m_ || goal_x > arm_start_max_object_x_m_)) {
+      stable_cycles_ = 0;
+      publishStop();
+      std::ostringstream status;
+      status << "waiting for base approach before arm motion: goal_x=" << goal_x
+             << " err_norm=" << err_norm;
+      publishStatus(status.str());
+      return;
+    }
+
     if (use_eef_refinement_ && err_norm <= eef_refinement_switch_distance_m_) {
+      if (!prepareEefRefinement(object)) {
+        return;
+      }
       stage_ = GraspStage::EEF_REFINE;
       stable_cycles_ = 0;
       publishStatus("switching to end-effector camera refinement", true);
@@ -459,19 +513,144 @@ private:
     publishStatus(status.str());
   }
 
+  bool prepareEefRefinement(const geometry_msgs::msg::PointStamped & object_in_target)
+  {
+    CameraInfo info;
+    std::optional<Bbox> eef_bbox;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (latest_eef_camera_info_) {
+        info = *latest_eef_camera_info_;
+      } else {
+        auto fallback_info = fallbackEefCameraInfo();
+        if (!fallback_info) {
+          publishStop();
+          publishStatus("waiting for end-effector camera info before near-field refinement");
+          return false;
+        }
+        info = *fallback_info;
+      }
+      eef_bbox = latest_eef_bbox_;
+    }
+
+    if (eef_bbox && (now() - eef_bbox->stamp).seconds() <= max_target_age_s_) {
+      return true;
+    }
+
+    if (!auto_init_eef_tracker_from_object_) {
+      publishStop();
+      publishStatus("waiting for end-effector tracker bbox near object");
+      return false;
+    }
+
+    const auto stamp = now();
+    if (last_eef_init_bbox_stamp_.nanoseconds() == 0 ||
+        (stamp - last_eef_init_bbox_stamp_).seconds() >= eef_init_bbox_republish_period_s_) {
+      if (publishProjectedEefInitBbox(object_in_target, info)) {
+        last_eef_init_bbox_stamp_ = stamp;
+      }
+    }
+
+    publishStop();
+    publishStatus("waiting for end-effector tracker bbox near object");
+    return false;
+  }
+
+  bool publishProjectedEefInitBbox(
+    const geometry_msgs::msg::PointStamped & object_in_target,
+    const CameraInfo & info)
+  {
+    const std::string eef_camera_frame =
+      eef_camera_frame_override_.empty() ? info.frame_id : eef_camera_frame_override_;
+
+    geometry_msgs::msg::PointStamped object_latest = object_in_target;
+    object_latest.header.stamp = builtin_interfaces::msg::Time();
+
+    geometry_msgs::msg::PointStamped object_in_eef_camera;
+    try {
+      object_in_eef_camera = tf_buffer_.transform(object_latest, eef_camera_frame);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "end-effector init bbox TF unavailable: %s", ex.what());
+      return false;
+    }
+
+    const double z_m = object_in_eef_camera.point.z;
+    if (!std::isfinite(z_m) || z_m <= 0.01) {
+      return false;
+    }
+
+    const double u = info.fx * object_in_eef_camera.point.x / z_m + info.cx;
+    const double v = info.fy * object_in_eef_camera.point.y / z_m + info.cy;
+    if (!std::isfinite(u) || !std::isfinite(v)) {
+      return false;
+    }
+
+    const double image_width = std::max(1.0, static_cast<double>(info.width));
+    const double image_height = std::max(1.0, static_cast<double>(info.height));
+    if (u < 0.0 || u >= image_width || v < 0.0 || v >= image_height) {
+      return false;
+    }
+
+    std::optional<double> measured_width;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      measured_width = latest_object_width_m_;
+    }
+    const double width_m = measured_width.value_or(gripper_fallback_object_width_m_);
+    const double bbox_w = clampValue(
+      eef_init_bbox_padding_scale_ * width_m * info.fx / z_m,
+      eef_init_bbox_min_size_px_, eef_init_bbox_max_size_px_);
+    const double bbox_h = clampValue(
+      eef_init_bbox_padding_scale_ * object_height_m_ * info.fy / z_m,
+      eef_init_bbox_min_size_px_, eef_init_bbox_max_size_px_);
+
+    const double x = clampValue(u - 0.5 * bbox_w, 0.0, image_width - 1.0);
+    const double y = clampValue(v - 0.5 * bbox_h, 0.0, image_height - 1.0);
+    const double w = std::min(bbox_w, image_width - x);
+    const double h = std::min(bbox_h, image_height - y);
+    if (w < 2.0 || h < 2.0) {
+      return false;
+    }
+
+    std_msgs::msg::Float32MultiArray msg;
+    msg.data = {
+      static_cast<float>(x),
+      static_cast<float>(y),
+      static_cast<float>(w),
+      static_cast<float>(h)};
+    eef_init_bbox_pub_->publish(msg);
+    return true;
+  }
+
   void updateEefRefinement(const geometry_msgs::msg::PointStamped & object_in_target)
   {
+    if (!prepareEefRefinement(object_in_target)) {
+      return;
+    }
+
     Bbox bbox;
     CameraInfo info;
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
-      if (!latest_eef_bbox_ || !latest_eef_camera_info_) {
+      if (!latest_eef_bbox_) {
         publishStop();
-        publishStatus("waiting for end-effector camera bbox or camera info");
+        publishStatus("waiting for end-effector camera bbox");
         return;
       }
       bbox = *latest_eef_bbox_;
-      info = *latest_eef_camera_info_;
+      if (latest_eef_camera_info_) {
+        info = *latest_eef_camera_info_;
+      } else {
+        auto fallback_info = fallbackEefCameraInfo();
+        if (!fallback_info) {
+          publishStop();
+          publishStatus("waiting for end-effector camera info");
+          return;
+        }
+        info = *fallback_info;
+      }
     }
 
     if ((now() - bbox.stamp).seconds() > max_target_age_s_) {
@@ -552,14 +731,24 @@ private:
     publishStatus(status.str());
   }
 
-  std::optional<geometry_msgs::msg::PointStamped> estimateObjectPoint()
+  std::optional<geometry_msgs::msg::PointStamped> estimateObjectPoint(
+    std::string * block_reason = nullptr)
   {
     Bbox bbox;
     CameraInfo info;
     sensor_msgs::msg::Image::ConstSharedPtr depth;
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
-      if (!latest_bbox_ || !latest_camera_info_ || !latest_depth_) {
+      if (!latest_bbox_) {
+        setBlockReason(block_reason, bboxInputDescription());
+        return std::nullopt;
+      }
+      if (!latest_camera_info_) {
+        setBlockReason(block_reason, "camera info on " + camera_info_topic_);
+        return std::nullopt;
+      }
+      if (!latest_depth_) {
+        setBlockReason(block_reason, "depth image on " + depth_topic_);
         return std::nullopt;
       }
       bbox = *latest_bbox_;
@@ -568,6 +757,7 @@ private:
     }
 
     if ((now() - bbox.stamp).seconds() > max_target_age_s_) {
+      setBlockReason(block_reason, "fresh " + bboxInputDescription());
       return std::nullopt;
     }
 
@@ -575,6 +765,7 @@ private:
     const double v = bbox.y + 0.5 * bbox.height;
     const auto depth_m = medianDepthAt(*depth, info, u, v);
     if (!depth_m) {
+      setBlockReason(block_reason, "valid depth at bbox center");
       return std::nullopt;
     }
     rememberMeasuredObjectWidth(bbox.width * (*depth_m) / info.fx);
@@ -589,9 +780,26 @@ private:
     try {
       return tf_buffer_.transform(object_camera, target_frame_);
     } catch (const tf2::TransformException & ex) {
+      setBlockReason(block_reason, "TF from " + object_camera.header.frame_id + " to " + target_frame_);
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "object TF transform failed: %s", ex.what());
       return std::nullopt;
     }
+  }
+
+  void setBlockReason(std::string * block_reason, const std::string & reason) const
+  {
+    if (block_reason) {
+      *block_reason = reason;
+    }
+  }
+
+  std::string bboxInputDescription() const
+  {
+    std::string description = "front bbox on " + bbox_topic_;
+    if (use_fallback_bbox_for_control_ && !fallback_bbox_topic_.empty()) {
+      description += " or fallback bbox on " + fallback_bbox_topic_;
+    }
+    return description;
   }
 
   std::optional<double> medianDepthAt(
@@ -765,24 +973,23 @@ private:
 
   void startMoveItServo()
   {
-    if (!servo_start_client_->wait_for_service(std::chrono::milliseconds(100))) {
+    if (!servo_start_client_->wait_for_service(std::chrono::milliseconds(500))) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 1000,
         "MoveIt Servo start service unavailable: /servo_node/start_servo");
       return;
     }
 
-    auto future = servo_start_client_->async_send_request(std::make_shared<Trigger::Request>());
-    const auto result = future.wait_for(std::chrono::seconds(1));
-    if (result != std::future_status::ready) {
-      RCLCPP_WARN(get_logger(), "MoveIt Servo start service call timed out");
-      return;
-    }
-
-    const auto response = future.get();
-    if (!response->success) {
-      RCLCPP_WARN(get_logger(), "MoveIt Servo start request returned false: %s", response->message.c_str());
-    }
+    servo_start_client_->async_send_request(
+      std::make_shared<Trigger::Request>(),
+      [this](rclcpp::Client<Trigger>::SharedFuture future) {
+        const auto response = future.get();
+        if (!response->success) {
+          RCLCPP_WARN(
+            get_logger(), "MoveIt Servo start request returned false: %s",
+            response->message.c_str());
+        }
+      });
   }
 
   void publishStop()
@@ -804,6 +1011,25 @@ private:
     msg.data = text;
     status_pub_->publish(msg);
     last_status_stamp_ = stamp;
+  }
+
+  std::optional<CameraInfo> fallbackEefCameraInfo() const
+  {
+    if (!allow_eef_camera_info_fallback_) {
+      return std::nullopt;
+    }
+
+    CameraInfo info;
+    info.fx = eef_camera_fallback_fx_;
+    info.fy = eef_camera_fallback_fy_;
+    info.width = static_cast<std::uint32_t>(eef_camera_fallback_width_px_);
+    info.height = static_cast<std::uint32_t>(eef_camera_fallback_height_px_);
+    info.cx = 0.5 * static_cast<double>(info.width);
+    info.cy = 0.5 * static_cast<double>(info.height);
+    info.frame_id =
+      eef_camera_frame_override_.empty() ? "eef_usb_camera_optical_frame" :
+      eef_camera_frame_override_;
+    return info;
   }
 
   void assignCargoId()
@@ -840,6 +1066,7 @@ private:
   std::string bbox_topic_;
   std::string fallback_bbox_topic_;
   std::string eef_bbox_topic_;
+  std::string eef_init_bbox_topic_;
   std::string depth_topic_;
   std::string camera_info_topic_;
   std::string eef_camera_info_topic_;
@@ -858,10 +1085,14 @@ private:
 
   bool auto_start_{false};
   bool auto_start_on_bbox_{false};
+  bool use_fallback_bbox_for_control_{false};
   bool start_servo_on_start_{true};
   bool open_gripper_on_start_{true};
   bool close_gripper_on_arrival_{true};
   bool use_eef_refinement_{true};
+  bool wait_for_base_approach_{false};
+  bool auto_init_eef_tracker_from_object_{true};
+  bool allow_eef_camera_info_fallback_{true};
   double command_rate_hz_{20.0};
   double max_target_age_s_{0.6};
   double linear_gain_{0.9};
@@ -876,12 +1107,23 @@ private:
   double grasp_offset_y_{0.0};
   double grasp_offset_z_{0.0};
   double eef_refinement_switch_distance_m_{0.12};
+  double arm_start_max_error_m_{0.40};
+  double arm_start_max_object_x_m_{0.60};
+  double object_height_m_{0.10};
+  double eef_init_bbox_min_size_px_{32.0};
+  double eef_init_bbox_max_size_px_{180.0};
+  double eef_init_bbox_padding_scale_{1.6};
+  double eef_init_bbox_republish_period_s_{0.5};
   double eef_final_depth_m_{0.08};
   double eef_center_tolerance_px_{18.0};
   double eef_depth_tolerance_m_{0.018};
   double eef_refine_lateral_gain_{0.8};
   double eef_refine_depth_gain_{0.5};
   double eef_refine_max_linear_speed_{0.012};
+  int eef_camera_fallback_width_px_{640};
+  int eef_camera_fallback_height_px_{480};
+  double eef_camera_fallback_fx_{554.0};
+  double eef_camera_fallback_fy_{554.0};
   double gripper_open_position_{0.025};
   double gripper_close_position_{-0.015};
   double gripper_max_effort_{-1.0};
@@ -909,6 +1151,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_event_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_current_id_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr eef_init_bbox_pub_;
   rclcpp_action::Client<GripperCommand>::SharedPtr gripper_client_;
   rclcpp::Client<Trigger>::SharedPtr servo_start_client_;
   rclcpp::TimerBase::SharedPtr timer_;
@@ -931,6 +1174,7 @@ private:
   GraspStage stage_{GraspStage::DEPTH_APPROACH};
   int stable_cycles_{0};
   rclcpp::Time last_status_stamp_;
+  rclcpp::Time last_eef_init_bbox_stamp_;
 };
 
 }  // namespace mp_control

@@ -40,13 +40,63 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "base_approach_distance",
-            default_value="0.80",
-            description="Meters to drive before grasping.",
+            default_value="0.28",
+            description="Meters to drive before grasping. Matches the hybrid depth simulation desired depth.",
         ),
         DeclareLaunchArgument(
             "base_approach_speed",
             default_value="0.12",
             description="Base linear speed in m/s during the approach stage.",
+        ),
+        DeclareLaunchArgument(
+            "base_transport_distance",
+            default_value="1.00",
+            description="Meters to drive after grasping and before placing.",
+        ),
+        DeclareLaunchArgument(
+            "base_transport_speed",
+            default_value="0.12",
+            description="Base linear speed in m/s during the transport stage.",
+        ),
+        DeclareLaunchArgument(
+            "base_turn_angle",
+            default_value="1.5708",
+            description="Radians to rotate after picking before transport. Positive turns left; 0 keeps the old straight path.",
+        ),
+        DeclareLaunchArgument(
+            "base_turn_speed",
+            default_value="0.45",
+            description="Base angular speed in rad/s during the post-pick turn.",
+        ),
+        DeclareLaunchArgument(
+            "post_place_move_distance",
+            default_value="1.00",
+            description="Meters to drive forward after placing, reversing, and turning.",
+        ),
+        DeclareLaunchArgument(
+            "post_place_move_speed",
+            default_value="0.12",
+            description="Base forward speed in m/s after placing, reversing, and turning.",
+        ),
+        DeclareLaunchArgument(
+            "post_place_reverse_distance",
+            default_value="0.35",
+            description="Meters to back up after placing cargo on the follower.",
+        ),
+        DeclareLaunchArgument(
+            "post_place_reverse_speed",
+            default_value="0.10",
+            description="Base reverse speed in m/s after placing cargo on the follower.",
+        ),
+        DeclareLaunchArgument(
+            "post_place_turn_angle",
+            default_value="1.5708",
+            description="Radians to rotate after the post-place reverse.",
+        ),
+        DeclareLaunchArgument(
+            "post_place_turn_speed",
+            default_value="0.45",
+            description="Base angular speed in rad/s during the post-place turn.",
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource([
@@ -64,6 +114,16 @@ def generate_launch_description():
                 "return_to_stow": LaunchConfiguration("return_to_stow"),
                 "base_approach_distance": LaunchConfiguration("base_approach_distance"),
                 "base_approach_speed": LaunchConfiguration("base_approach_speed"),
+                "base_transport_distance": LaunchConfiguration("base_transport_distance"),
+                "base_transport_speed": LaunchConfiguration("base_transport_speed"),
+                "base_turn_angle": LaunchConfiguration("base_turn_angle"),
+                "base_turn_speed": LaunchConfiguration("base_turn_speed"),
+                "post_place_move_distance": LaunchConfiguration("post_place_move_distance"),
+                "post_place_move_speed": LaunchConfiguration("post_place_move_speed"),
+                "post_place_reverse_distance": LaunchConfiguration("post_place_reverse_distance"),
+                "post_place_reverse_speed": LaunchConfiguration("post_place_reverse_speed"),
+                "post_place_turn_angle": LaunchConfiguration("post_place_turn_angle"),
+                "post_place_turn_speed": LaunchConfiguration("post_place_turn_speed"),
             }.items(),
         ),
     ])

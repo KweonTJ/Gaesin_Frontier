@@ -40,13 +40,15 @@ public:
     declare_parameter<std::string>("platoon_mode_topic", "/leader/platoon_mode");
     declare_parameter<std::string>("initial_task_state", "IDLE");
     declare_parameter<std::string>("initial_cargo_state", "EMPTY");
-    declare_parameter<std::string>("initial_platoon_mode", "STOP");
-    declare_parameter<bool>("initial_follower_enable", false);
+    declare_parameter<std::string>("initial_platoon_mode", "FOLLOW");
+    declare_parameter<bool>("initial_follower_enable", true);
+    declare_parameter<bool>("follow_while_idle", true);
 
     task_state_ = get_parameter("initial_task_state").as_string();
     cargo_state_ = get_parameter("initial_cargo_state").as_string();
     platoon_mode_ = get_parameter("initial_platoon_mode").as_string();
     follower_enable_ = get_parameter("initial_follower_enable").as_bool();
+    follow_while_idle_ = get_parameter("follow_while_idle").as_bool();
 
     const auto state_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     task_state_pub_ = create_publisher<std_msgs::msg::String>(
@@ -115,11 +117,26 @@ private:
     });
   }
 
+  static bool starts_with(const std::string & haystack, const std::string & needle)
+  {
+    return haystack.rfind(needle, 0) == 0;
+  }
+
+  static std::string status_stage(const std::string & status)
+  {
+    const auto colon = status.find(':');
+    if (colon == std::string::npos) {
+      return status;
+    }
+    return status.substr(0, colon);
+  }
+
   void handle_mp_control_status(const std::string & raw_status)
   {
     const auto status = uppercase(raw_status);
+    const auto stage = status_stage(status);
 
-    if (contains_any(status, {"ERROR", "FAIL"})) {
+    if (contains_any(stage, {"ERROR", "FAIL"})) {
       set_task_state("ERROR");
       set_cargo_state("ERROR");
       set_follower_enable(false);
@@ -127,7 +144,42 @@ private:
       return;
     }
 
-    if (contains_any(status, {"GRASPED", "PICK_SUCCESS", "PICK_DONE", "PICKED"})) {
+    if (
+      stage == "READY" || stage == "DETECTED" ||
+      contains_any(stage, {"WAITING FOR FRESH", "WAITING FOR VALID DEPTH", "WAITING FOR CAMERA INFO"}))
+    {
+      set_task_state("IDLE");
+      set_idle_platooning_state();
+      return;
+    }
+
+    if (contains(stage, "GRASP SEQUENCE STARTED")) {
+      set_task_state("MOVING");
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+      return;
+    }
+
+    if (contains(stage, "WAITING FOR BASE APPROACH")) {
+      set_task_state("MOVING");
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+      return;
+    }
+
+    if (stage == "BASE_APPROACH") {
+      set_task_state("MOVING");
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+      return;
+    }
+
+    if (stage == "BASE_ALIGNED" || stage == "APPROACH" || stage == "FULL_REACH") {
+      set_task_state("PICKING");
+      return;
+    }
+
+    if (contains_any(stage, {"GRASPED", "PICK_SUCCESS", "PICK_DONE", "PICKED"})) {
       set_cargo_state("GRASPED");
       set_task_state("WAIT_FOLLOWER");
       set_follower_enable(true);
@@ -135,7 +187,15 @@ private:
       return;
     }
 
-    if (contains_any(status, {"PLACE_DONE", "LOAD_DONE", "LOADED"})) {
+    if (starts_with(stage, "HANDOFF") || stage == "WAIT_FOLLOWER") {
+      set_cargo_state("GRASPED");
+      set_task_state("WAIT_FOLLOWER");
+      set_follower_enable(true);
+      set_platoon_mode("STANDBY");
+      return;
+    }
+
+    if (stage == "CARGO_LOADED" || contains_any(stage, {"PLACE_DONE", "LOAD_DONE", "LOADED"})) {
       set_task_state("CARGO_LOADED");
       set_cargo_state("LOADED");
       set_follower_enable(true);
@@ -143,14 +203,42 @@ private:
       return;
     }
 
-    if (contains(status, "DONE")) {
+    if (stage == "STAY") {
+      set_task_state("CARGO_LOADED");
+      set_cargo_state("LOADED");
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+      return;
+    }
+
+    if (stage == "DONE") {
       set_task_state("DONE");
       set_follower_enable(false);
       set_platoon_mode("STOP");
       return;
     }
 
-    if (contains_any(status, {"PLACING", "PLACE"})) {
+    if (contains_any(stage, {"PICKING", "GRASPING", "PICK"})) {
+      set_task_state("PICKING");
+      return;
+    }
+
+    if (contains_any(stage, {"MOVING_WITH_CARGO", "POST_PLACE_MOVE", "NAVIGATING"})) {
+      set_task_state("MOVING");
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+      return;
+    }
+
+    if (stage == "POST_PLACE_ARRIVED") {
+      set_task_state("CARGO_LOADED");
+      set_cargo_state("LOADED");
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+      return;
+    }
+
+    if (contains_any(stage, {"PLACING", "PLACE"})) {
       set_task_state("PLACING_ON_FOLLOWER");
       set_cargo_state("LOADING");
       set_follower_enable(true);
@@ -158,15 +246,11 @@ private:
       return;
     }
 
-    if (contains_any(status, {"PICKING", "GRASPING", "PICK:"})) {
-      set_task_state("PICKING");
-      return;
-    }
-
-    if (contains_any(status, {"MOVING", "NAVIGATING"})) {
-      set_task_state("MOVING");
+    if (contains_any(stage, {"RELEASE", "LOADING"})) {
+      set_task_state("PLACING_ON_FOLLOWER");
+      set_cargo_state("LOADING");
       set_follower_enable(true);
-      set_platoon_mode("FOLLOW");
+      set_platoon_mode("STANDBY");
       return;
     }
 
@@ -182,6 +266,11 @@ private:
       set_task_state("ERROR");
       set_follower_enable(false);
       set_platoon_mode("STOP");
+      return;
+    }
+
+    if (contains(event, "ASSIGNED")) {
+      set_cargo_state("EMPTY");
       return;
     }
 
@@ -228,6 +317,17 @@ private:
     platoon_mode_pub_->publish(platoon_msg);
   }
 
+  void set_idle_platooning_state()
+  {
+    if (follow_while_idle_) {
+      set_follower_enable(true);
+      set_platoon_mode("FOLLOW");
+    } else {
+      set_follower_enable(false);
+      set_platoon_mode("STOP");
+    }
+  }
+
   void set_task_state(const std::string & value)
   {
     set_string_state("task_state", task_state_, value);
@@ -269,6 +369,7 @@ private:
   std::string platoon_mode_;
   std::string current_cargo_id_;
   bool follower_enable_{false};
+  bool follow_while_idle_{true};
 
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr task_state_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_state_pub_;

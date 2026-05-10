@@ -8,6 +8,7 @@
 
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/imgproc.hpp>
+#include <sensor_msgs/image_encodings.hpp>
 
 #ifndef HYBRID_CSRT_IBVS_HAS_OPENCV_TRACKING
 #include <opencv2/video/tracking.hpp>
@@ -27,6 +28,10 @@ CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
 
   const auto sensor_qos = rclcpp::SensorDataQoS();
   const auto default_qos = rclcpp::QoS(rclcpp::KeepLast(10));
+  const auto init_bbox_qos =
+    rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+  const auto tracked_bbox_qos =
+    rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
   const auto status_qos = rclcpp::QoS(rclcpp::KeepLast(10)).reliable().transient_local();
 
   image_sub_ = create_subscription<sensor_msgs::msg::Image>(
@@ -44,10 +49,11 @@ CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
     [this](const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { onCameraInfo(msg); });
 
   init_bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
-    init_bbox_topic_, default_qos,
+    init_bbox_topic_, init_bbox_qos,
     [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onInitBbox(msg); });
 
-  tracked_bbox_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>(tracked_bbox_topic_, default_qos);
+  tracked_bbox_pub_ =
+    create_publisher<std_msgs::msg::Float32MultiArray>(tracked_bbox_topic_, tracked_bbox_qos);
 
   if (enable_cmd_vel_) {
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>(cmd_vel_topic_, default_qos);
@@ -190,15 +196,12 @@ void CsrtIbvsNode::onDepth(const sensor_msgs::msg::Image::ConstSharedPtr msg)
 
 void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
 {
-  cv_bridge::CvImagePtr cv_ptr;
-  try {
-    cv_ptr = cv_bridge::toCvCopy(msg, kBgr8);
-  } catch (const cv_bridge::Exception & ex) {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1500, "image cv_bridge conversion failed: %s", ex.what());
+  const auto frame_bgr = imageMsgToBgr(msg);
+  if (!frame_bgr) {
     return;
   }
 
-  const cv::Mat & frame = cv_ptr->image;
+  const cv::Mat & frame = *frame_bgr;
   if (frame.empty()) {
     publishStatus("empty image received");
     return;
@@ -300,6 +303,85 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   publishStatus(status.str());
 }
 
+std::optional<cv::Mat> CsrtIbvsNode::imageMsgToBgr(
+  const sensor_msgs::msg::Image::ConstSharedPtr & msg)
+{
+  const std::string & encoding = msg->encoding;
+  if (encoding == sensor_msgs::image_encodings::TYPE_16UC1 ||
+      encoding == "16UC1" ||
+      encoding == sensor_msgs::image_encodings::MONO16 ||
+      encoding == "mono16" ||
+      encoding == sensor_msgs::image_encodings::TYPE_32FC1 ||
+      encoding == "32FC1") {
+    return depthMsgToBgr(msg);
+  }
+
+  try {
+    return cv_bridge::toCvCopy(msg, kBgr8)->image;
+  } catch (const cv_bridge::Exception & ex) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1500,
+      "image cv_bridge conversion failed: %s", ex.what());
+    return std::nullopt;
+  }
+}
+
+std::optional<cv::Mat> CsrtIbvsNode::depthMsgToBgr(
+  const sensor_msgs::msg::Image::ConstSharedPtr & msg)
+{
+  cv::Mat depth_m;
+
+  if (msg->encoding == sensor_msgs::image_encodings::TYPE_16UC1 ||
+      msg->encoding == "16UC1" ||
+      msg->encoding == sensor_msgs::image_encodings::MONO16 ||
+      msg->encoding == "mono16") {
+    try {
+      const auto cv_ptr = cv_bridge::toCvCopy(msg, sensor_msgs::image_encodings::TYPE_16UC1);
+      cv_ptr->image.convertTo(depth_m, CV_32FC1, depth_unit_scale_);
+    } catch (const cv_bridge::Exception & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1500,
+        "depth image conversion failed: %s", ex.what());
+      return std::nullopt;
+    }
+  } else if (msg->encoding == sensor_msgs::image_encodings::TYPE_32FC1 ||
+             msg->encoding == "32FC1") {
+    try {
+      depth_m = cv_bridge::toCvCopy(msg, sensor_msgs::image_encodings::TYPE_32FC1)->image;
+    } catch (const cv_bridge::Exception & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1500,
+        "depth image conversion failed: %s", ex.what());
+      return std::nullopt;
+    }
+  } else {
+    return std::nullopt;
+  }
+
+  if (depth_m.empty()) {
+    return std::nullopt;
+  }
+
+  cv::Mat gray(depth_m.size(), CV_8UC1, cv::Scalar(0));
+  const double range = std::max(0.001, max_valid_depth_m_ - min_valid_depth_m_);
+  for (int row = 0; row < depth_m.rows; ++row) {
+    const float * depth_row = depth_m.ptr<float>(row);
+    uint8_t * gray_row = gray.ptr<uint8_t>(row);
+    for (int col = 0; col < depth_m.cols; ++col) {
+      const double z = depth_row[col];
+      if (!std::isfinite(z) || z < min_valid_depth_m_ || z > max_valid_depth_m_) {
+        continue;
+      }
+      const double normalized = (max_valid_depth_m_ - z) / range;
+      gray_row[col] = static_cast<uint8_t>(clampValue(normalized, 0.0, 1.0) * 255.0);
+    }
+  }
+
+  cv::Mat bgr;
+  cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
+  return bgr;
+}
+
 bool CsrtIbvsNode::initializeTracker(const cv::Mat & frame, const cv::Rect & bbox)
 {
   try {
@@ -312,15 +394,31 @@ bool CsrtIbvsNode::initializeTracker(const cv::Mat & frame, const cv::Rect & bbo
     cv::cvtColor(frame, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, cv::Scalar(0, 30, 20), cv::Scalar(180, 255, 255), mask);
 
-    const cv::Mat roi = hsv(bbox);
     const cv::Mat roi_mask = mask(bbox);
-    const int channels[] = {0, 1};
-    const int hist_size[] = {30, 32};
-    const float h_range[] = {0.0F, 180.0F};
-    const float s_range[] = {0.0F, 256.0F};
-    const float * ranges[] = {h_range, s_range};
+    const int color_pixels = cv::countNonZero(roi_mask);
+    const int min_color_pixels = std::max(8, bbox.area() / 100);
+    if (color_pixels >= min_color_pixels) {
+      const cv::Mat roi = hsv(bbox);
+      const int channels[] = {0, 1};
+      const int hist_size[] = {30, 32};
+      const float h_range[] = {0.0F, 180.0F};
+      const float s_range[] = {0.0F, 256.0F};
+      const float * ranges[] = {h_range, s_range};
 
-    cv::calcHist(&roi, 1, channels, roi_mask, tracker_hist_, 2, hist_size, ranges);
+      cv::calcHist(&roi, 1, channels, roi_mask, tracker_hist_, 2, hist_size, ranges);
+      tracker_uses_gray_ = false;
+    } else {
+      cv::Mat gray;
+      cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+      const cv::Mat roi = gray(bbox);
+      const int channels[] = {0};
+      const int hist_size[] = {32};
+      const float gray_range[] = {1.0F, 256.0F};
+      const float * ranges[] = {gray_range};
+
+      cv::calcHist(&roi, 1, channels, cv::Mat(), tracker_hist_, 1, hist_size, ranges);
+      tracker_uses_gray_ = true;
+    }
     if (cv::countNonZero(tracker_hist_) == 0) {
       throw cv::Exception(cv::Error::StsBadArg, "empty CamShift histogram", __func__, __FILE__, __LINE__);
     }
@@ -355,15 +453,28 @@ bool CsrtIbvsNode::updateTracker(const cv::Mat & frame, cv::Rect & bbox)
   cv::Mat hsv;
   cv::Mat mask;
   cv::Mat back_project;
-  cv::cvtColor(frame, hsv, cv::COLOR_BGR2HSV);
-  cv::inRange(hsv, cv::Scalar(0, 30, 20), cv::Scalar(180, 255, 255), mask);
+  if (tracker_uses_gray_) {
+    cv::Mat gray;
+    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+    const int channels[] = {0};
+    const float gray_range[] = {1.0F, 256.0F};
+    const float * ranges[] = {gray_range};
+    cv::calcBackProject(&gray, 1, channels, tracker_hist_, back_project, ranges);
+  } else {
+    cv::cvtColor(frame, hsv, cv::COLOR_BGR2HSV);
+    cv::inRange(hsv, cv::Scalar(0, 30, 20), cv::Scalar(180, 255, 255), mask);
 
-  const int channels[] = {0, 1};
-  const float h_range[] = {0.0F, 180.0F};
-  const float s_range[] = {0.0F, 256.0F};
-  const float * ranges[] = {h_range, s_range};
-  cv::calcBackProject(&hsv, 1, channels, tracker_hist_, back_project, ranges);
-  cv::bitwise_and(back_project, mask, back_project);
+    const int channels[] = {0, 1};
+    const float h_range[] = {0.0F, 180.0F};
+    const float s_range[] = {0.0F, 256.0F};
+    const float * ranges[] = {h_range, s_range};
+    cv::calcBackProject(&hsv, 1, channels, tracker_hist_, back_project, ranges);
+    cv::bitwise_and(back_project, mask, back_project);
+  }
+
+  if (back_project.empty() || cv::sum(back_project)[0] <= 0.0) {
+    return false;
+  }
 
   const cv::Rect image_bounds(0, 0, frame.cols, frame.rows);
   tracker_window_ = tracker_window_ & image_bounds;
@@ -401,6 +512,7 @@ void CsrtIbvsNode::resetTracker()
   tracker_hist_.release();
   tracker_window_ = cv::Rect();
   tracker_initialized_ = false;
+  tracker_uses_gray_ = false;
 #endif
 }
 

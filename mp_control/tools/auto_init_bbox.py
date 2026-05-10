@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Detect a colored target in the camera image and publish one initial bbox."""
+"""Detect a target region and publish one initial bbox."""
 
+import sys
 import time
 
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy
+from rclpy.qos import QoSProfile
+from rclpy.qos import ReliabilityPolicy
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray
 from std_msgs.msg import String
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 
 class AutoInitBbox(Node):
@@ -18,12 +28,36 @@ class AutoInitBbox(Node):
         self.image_topic = self.declare_parameter("image_topic", "/camera/color/image_raw").value
         self.bbox_topic = self.declare_parameter("bbox_topic", "/target/init_bbox").value
         self.status_topic = self.declare_parameter("status_topic", "/target/auto_init_bbox_status").value
-        self.color_mode = self.declare_parameter("color_mode", "red").value
+        self.color_mode = self.declare_parameter("color_mode", "black").value
 
         self.min_mask_pixels = int(self.declare_parameter("min_mask_pixels", 700).value)
         self.min_bbox_width_px = float(self.declare_parameter("min_bbox_width_px", 20.0).value)
         self.min_bbox_height_px = float(self.declare_parameter("min_bbox_height_px", 20.0).value)
         self.max_bbox_area_ratio = float(self.declare_parameter("max_bbox_area_ratio", 0.65).value)
+        self.min_bbox_aspect_ratio = float(
+            self.declare_parameter("min_bbox_aspect_ratio", 0.0).value)
+        self.max_bbox_aspect_ratio = float(
+            self.declare_parameter("max_bbox_aspect_ratio", 1000.0).value)
+        self.roi_min_x_ratio = float(self.declare_parameter("roi_min_x_ratio", 0.0).value)
+        self.roi_max_x_ratio = float(self.declare_parameter("roi_max_x_ratio", 1.0).value)
+        self.roi_min_y_ratio = float(self.declare_parameter("roi_min_y_ratio", 0.0).value)
+        self.roi_max_y_ratio = float(self.declare_parameter("roi_max_y_ratio", 1.0).value)
+        self.prefer_center = bool(self.declare_parameter("prefer_center", True).value)
+        self.auto_color_min = int(self.declare_parameter("auto_color_min", 55).value)
+        self.auto_color_margin = int(self.declare_parameter("auto_color_margin", 35).value)
+        self.black_max = int(self.declare_parameter("black_max", 85).value)
+        self.black_min_contrast = int(self.declare_parameter("black_min_contrast", 20).value)
+        self.depth_unit_scale = float(self.declare_parameter("depth_unit_scale", 0.001).value)
+        self.depth_min_m = float(self.declare_parameter("depth_min_m", 0.12).value)
+        self.depth_max_m = float(self.declare_parameter("depth_max_m", 1.2).value)
+        self.depth_near_percentile = float(
+            self.declare_parameter("depth_near_percentile", 8.0).value)
+        self.depth_band_m = float(self.declare_parameter("depth_band_m", 0.08).value)
+        self.box_min_fill_ratio = float(self.declare_parameter("box_min_fill_ratio", 0.45).value)
+        self.box_max_depth_std_m = float(self.declare_parameter("box_max_depth_std_m", 0.08).value)
+        self.box_center_weight = float(self.declare_parameter("box_center_weight", 0.55).value)
+        self.box_area_weight = float(self.declare_parameter("box_area_weight", 0.30).value)
+        self.box_depth_weight = float(self.declare_parameter("box_depth_weight", 0.15).value)
 
         self.publish_repeat = int(self.declare_parameter("publish_repeat", 5).value)
         self.repeat_period_s = float(self.declare_parameter("repeat_period_s", 0.12).value)
@@ -37,23 +71,40 @@ class AutoInitBbox(Node):
         self.green_margin = int(self.declare_parameter("green_margin", 25).value)
         self.green_ratio = float(self.declare_parameter("green_ratio", 1.15).value)
 
-        self.bbox_pub = self.create_publisher(Float32MultiArray, self.bbox_topic, 10)
-        self.status_pub = self.create_publisher(String, self.status_topic, 10)
-        self.image_sub = self.create_subscription(Image, self.image_topic, self.on_image, 10)
+        latched_qos = QoSProfile(depth=1)
+        latched_qos.reliability = ReliabilityPolicy.RELIABLE
+        latched_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+
+        self.bbox_pub = self.create_publisher(Float32MultiArray, self.bbox_topic, latched_qos)
+        self.status_pub = self.create_publisher(String, self.status_topic, latched_qos)
+        self.image_sub = self.create_subscription(
+            Image, self.image_topic, self.on_image, qos_profile_sensor_data)
         self.timeout_timer = self.create_timer(0.5, self.on_timeout)
+        self.heartbeat_timer = self.create_timer(2.0, self.on_heartbeat)
 
         self.start_time = time.monotonic()
         self.published = False
         self.last_warn_time = 0.0
+        self.logged_first_image = False
+        self.last_status = ""
 
         self.publish_status(
             f"waiting for {self.color_mode} target on {self.image_topic}; publishing bbox to {self.bbox_topic}")
 
     def publish_status(self, text):
+        self.last_status = text
         msg = String()
         msg.data = text
         self.status_pub.publish(msg)
         self.get_logger().info(text)
+
+    def on_heartbeat(self):
+        if self.published:
+            return
+        if self.last_status:
+            msg = String()
+            msg.data = self.last_status
+            self.status_pub.publish(msg)
 
     def on_timeout(self):
         if self.published or self.timeout_s <= 0.0:
@@ -66,23 +117,43 @@ class AutoInitBbox(Node):
         if self.published:
             return
 
-        image = self.image_to_rgb(msg)
-        if image is None:
+        bbox = None
+        if self.color_mode == "box":
+            bbox = self.depth_box_bbox(msg)
+            image_width = msg.width
+            image_height = msg.height
+            if bbox is None:
+                return
+            mask = None
+        elif self.color_mode == "depth_near":
+            mask = self.depth_near_mask(msg)
+            image_width = msg.width
+            image_height = msg.height
+            if mask is None:
+                return
+        else:
+            image = self.image_to_rgb(msg)
+            if image is None:
+                return
+            mask = self.make_mask(image)
+            image_width = image.shape[1]
+            image_height = image.shape[0]
+            mask = self.apply_roi(mask, image_width, image_height)
+
+        if not self.logged_first_image:
+            self.logged_first_image = True
+            self.publish_status(
+                f"receiving image: encoding={msg.encoding} size={msg.width}x{msg.height}")
+
+        if bbox is None:
+            bbox = self.mask_to_bbox(mask, image_width, image_height)
+        if bbox is None:
+            pixels = int(np.count_nonzero(mask)) if mask is not None else 0
+            self.throttled_waiting_status(f"target pixels too small: {pixels}")
             return
 
-        mask = self.make_mask(image)
-        ys, xs = np.nonzero(mask)
-        if xs.size < self.min_mask_pixels:
-            self.throttled_waiting_status(f"target pixels too small: {xs.size}")
-            return
-
-        x_min = int(xs.min())
-        x_max = int(xs.max())
-        y_min = int(ys.min())
-        y_max = int(ys.max())
-        width = float(x_max - x_min + 1)
-        height = float(y_max - y_min + 1)
-        area_ratio = (width * height) / float(max(1, image.shape[0] * image.shape[1]))
+        x_min, y_min, width, height, pixels = bbox
+        area_ratio = (width * height) / float(max(1, image_width * image_height))
 
         if width < self.min_bbox_width_px or height < self.min_bbox_height_px:
             self.throttled_waiting_status(f"bbox too small: {width:.1f}x{height:.1f}")
@@ -92,9 +163,15 @@ class AutoInitBbox(Node):
             self.throttled_waiting_status(f"bbox too large: area_ratio={area_ratio:.2f}")
             return
 
-        bbox = [float(x_min), float(y_min), width, height]
-        self.publish_status(f"auto init bbox detected: {bbox}")
-        self.publish_bbox_repeated(bbox)
+        aspect_ratio = width / max(1.0, height)
+        if aspect_ratio < self.min_bbox_aspect_ratio or aspect_ratio > self.max_bbox_aspect_ratio:
+            self.throttled_waiting_status(
+                f"bbox aspect rejected: ratio={aspect_ratio:.2f}")
+            return
+
+        bbox_msg = [float(x_min), float(y_min), width, height]
+        self.publish_status(f"auto init bbox detected: {bbox_msg}; pixels={pixels}")
+        self.publish_bbox_repeated(bbox_msg)
         self.published = True
 
     def throttled_waiting_status(self, reason):
@@ -113,6 +190,10 @@ class AutoInitBbox(Node):
             time.sleep(max(0.0, self.repeat_period_s))
 
     def image_to_rgb(self, msg):
+        encoding = msg.encoding.lower()
+        if encoding in ("yuv422_yuy2", "yuyv", "yuyv422"):
+            return self.yuyv_to_rgb(msg)
+
         channels = self.encoding_channels(msg.encoding)
         if channels is None:
             self.throttled_waiting_status(f"unsupported image encoding: {msg.encoding}")
@@ -133,7 +214,6 @@ class AutoInitBbox(Node):
             rows.append(data[start:end].reshape((msg.width, channels)))
         image = np.stack(rows, axis=0)
 
-        encoding = msg.encoding.lower()
         if encoding in ("bgr8", "bgra8"):
             rgb = image[:, :, [2, 1, 0]]
         elif encoding in ("rgb8", "rgba8"):
@@ -141,6 +221,45 @@ class AutoInitBbox(Node):
         else:
             return None
         return rgb.astype(np.uint16)
+
+    def yuyv_to_rgb(self, msg):
+        expected_step = msg.width * 2
+        if msg.step < expected_step:
+            self.throttled_waiting_status(
+                f"invalid YUYV image step: step={msg.step}, expected>={expected_step}")
+            return None
+
+        data = np.frombuffer(msg.data, dtype=np.uint8)
+        row_stride = int(msg.step)
+        rows = []
+        for row in range(msg.height):
+            start = row * row_stride
+            end = start + expected_step
+            rows.append(data[start:end].reshape((msg.width // 2, 4)))
+        yuyv = np.stack(rows, axis=0).astype(np.float32)
+
+        y0 = yuyv[:, :, 0]
+        u = yuyv[:, :, 1] - 128.0
+        y1 = yuyv[:, :, 2]
+        v = yuyv[:, :, 3] - 128.0
+
+        rgb0 = self.yuv_to_rgb_pixels(y0, u, v)
+        rgb1 = self.yuv_to_rgb_pixels(y1, u, v)
+        rgb = np.empty((msg.height, msg.width, 3), dtype=np.uint16)
+        rgb[:, 0::2, :] = rgb0
+        rgb[:, 1::2, :] = rgb1
+        return rgb
+
+    @staticmethod
+    def yuv_to_rgb_pixels(y, u, v):
+        r = y + 1.402 * v
+        g = y - 0.344136 * u - 0.714136 * v
+        b = y + 1.772 * u
+        return np.stack([
+            np.clip(r, 0, 255),
+            np.clip(g, 0, 255),
+            np.clip(b, 0, 255),
+        ], axis=2).astype(np.uint16)
 
     @staticmethod
     def encoding_channels(encoding):
@@ -155,6 +274,21 @@ class AutoInitBbox(Node):
         r = image[:, :, 0]
         g = image[:, :, 1]
         b = image[:, :, 2]
+        max_channel = np.maximum(np.maximum(r, g), b)
+        min_channel = np.minimum(np.minimum(r, g), b)
+
+        if self.color_mode == "auto":
+            return (
+                (max_channel >= self.auto_color_min) &
+                ((max_channel - min_channel) >= self.auto_color_margin)
+            )
+
+        if self.color_mode == "black":
+            luma = ((77 * r) + (150 * g) + (29 * b)) // 256
+            scene_luma = float(np.median(luma))
+            dark_enough = luma <= self.black_max
+            contrasted = (scene_luma - luma) >= self.black_min_contrast
+            return dark_enough & contrasted
 
         if self.color_mode == "green":
             return (
@@ -171,6 +305,236 @@ class AutoInitBbox(Node):
             ((r - np.maximum(g, b)) >= self.red_margin)
         )
 
+    def depth_near_mask(self, msg):
+        depth = self.image_to_depth_m(msg)
+        if depth is None:
+            return None
+
+        valid = (
+            np.isfinite(depth) &
+            (depth >= self.depth_min_m) &
+            (depth <= self.depth_max_m)
+        )
+        valid = self.apply_roi(valid, msg.width, msg.height)
+        valid_depth = depth[valid]
+        if valid_depth.size < self.min_mask_pixels:
+            self.throttled_waiting_status(
+                f"valid depth pixels in ROI too small: {valid_depth.size}")
+            return None
+
+        percentile = min(50.0, max(0.1, self.depth_near_percentile))
+        near_depth = float(np.percentile(valid_depth, percentile))
+        band = max(0.005, self.depth_band_m)
+        mask = valid & (depth <= near_depth + band)
+        return mask
+
+    def depth_box_bbox(self, msg):
+        depth = self.image_to_depth_m(msg)
+        if depth is None:
+            return None
+        if cv2 is None:
+            self.throttled_waiting_status("box mode requires OpenCV connected components")
+            return None
+
+        valid = (
+            np.isfinite(depth) &
+            (depth >= self.depth_min_m) &
+            (depth <= self.depth_max_m)
+        )
+        valid = self.apply_roi(valid, msg.width, msg.height)
+        if int(np.count_nonzero(valid)) < self.min_mask_pixels:
+            self.throttled_waiting_status(
+                f"valid box depth pixels in ROI too small: {int(np.count_nonzero(valid))}")
+            return None
+
+        labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            valid.astype(np.uint8), 8)
+        if labels_count <= 1:
+            self.throttled_waiting_status("no box-like depth components")
+            return None
+
+        best = None
+        best_score = -1.0
+        image_area = float(max(1, msg.width * msg.height))
+        image_center_x = 0.5 * float(msg.width)
+        image_center_y = 0.5 * float(msg.height)
+        image_diag = max(1.0, float(np.hypot(msg.width, msg.height)))
+
+        for index in range(1, labels_count):
+            pixels = int(stats[index, cv2.CC_STAT_AREA])
+            if pixels < self.min_mask_pixels:
+                continue
+
+            x = int(stats[index, cv2.CC_STAT_LEFT])
+            y = int(stats[index, cv2.CC_STAT_TOP])
+            width = float(stats[index, cv2.CC_STAT_WIDTH])
+            height = float(stats[index, cv2.CC_STAT_HEIGHT])
+            if width < self.min_bbox_width_px or height < self.min_bbox_height_px:
+                continue
+
+            bbox_area = width * height
+            area_ratio = bbox_area / image_area
+            if area_ratio > self.max_bbox_area_ratio:
+                continue
+
+            aspect_ratio = width / max(1.0, height)
+            if aspect_ratio < self.min_bbox_aspect_ratio or aspect_ratio > self.max_bbox_aspect_ratio:
+                continue
+
+            fill_ratio = float(pixels) / max(1.0, bbox_area)
+            if fill_ratio < self.box_min_fill_ratio:
+                continue
+
+            component_depths = depth[labels == index]
+            component_depths = component_depths[np.isfinite(component_depths)]
+            if component_depths.size < self.min_mask_pixels:
+                continue
+            depth_std = float(np.std(component_depths))
+            if depth_std > self.box_max_depth_std_m:
+                continue
+
+            center_x = x + 0.5 * width
+            center_y = y + 0.5 * height
+            center_distance = np.hypot(
+                center_x - image_center_x,
+                center_y - image_center_y) / image_diag
+            center_score = 1.0 - min(1.0, center_distance)
+            area_score = min(1.0, area_ratio / max(0.001, self.max_bbox_area_ratio))
+            depth_score = 1.0 - min(1.0, depth_std / max(0.001, self.box_max_depth_std_m))
+            rectangular_score = min(1.0, fill_ratio)
+            score = (
+                self.box_center_weight * center_score +
+                self.box_area_weight * area_score +
+                self.box_depth_weight * depth_score
+            ) * rectangular_score
+
+            if score > best_score:
+                best_score = score
+                best = (x, y, width, height, pixels, fill_ratio, depth_std, score)
+
+        if best is None:
+            self.throttled_waiting_status("no rectangular box candidate in depth ROI")
+            return None
+
+        x, y, width, height, pixels, fill_ratio, depth_std, score = best
+        self.publish_status(
+            "box candidate: bbox=[{},{},{:.1f},{:.1f}] pixels={} fill={:.2f} depth_std={:.3f} score={:.2f}".format(
+                x, y, width, height, pixels, fill_ratio, depth_std, score))
+        return x, y, width, height, pixels
+
+    def apply_roi(self, mask, image_width, image_height):
+        x0 = int(np.floor(np.clip(self.roi_min_x_ratio, 0.0, 1.0) * image_width))
+        x1 = int(np.ceil(np.clip(self.roi_max_x_ratio, 0.0, 1.0) * image_width))
+        y0 = int(np.floor(np.clip(self.roi_min_y_ratio, 0.0, 1.0) * image_height))
+        y1 = int(np.ceil(np.clip(self.roi_max_y_ratio, 0.0, 1.0) * image_height))
+
+        x0 = max(0, min(x0, image_width))
+        x1 = max(0, min(x1, image_width))
+        y0 = max(0, min(y0, image_height))
+        y1 = max(0, min(y1, image_height))
+
+        if x1 <= x0 or y1 <= y0:
+            return mask
+
+        roi_mask = np.zeros_like(mask, dtype=bool)
+        roi_mask[y0:y1, x0:x1] = mask[y0:y1, x0:x1]
+        return roi_mask
+
+    def image_to_depth_m(self, msg):
+        encoding = msg.encoding.lower()
+        if encoding in ("16uc1", "mono16"):
+            depth = self.strided_image_array(msg, np.uint16, 2)
+            if depth is None:
+                return None
+            if msg.is_bigendian != (sys.byteorder == "big"):
+                depth = depth.byteswap()
+            return depth.astype(np.float32) * self.depth_unit_scale
+
+        if encoding == "32fc1":
+            depth = self.strided_image_array(msg, np.float32, 4)
+            if depth is None:
+                return None
+            if msg.is_bigendian != (sys.byteorder == "big"):
+                depth = depth.byteswap()
+            return depth.astype(np.float32)
+
+        self.throttled_waiting_status(f"unsupported depth encoding: {msg.encoding}")
+        return None
+
+    def strided_image_array(self, msg, dtype, bytes_per_pixel):
+        expected_step = msg.width * bytes_per_pixel
+        if msg.step < expected_step:
+            self.throttled_waiting_status(
+                f"invalid image step: step={msg.step}, expected>={expected_step}")
+            return None
+        try:
+            return np.ndarray(
+                shape=(msg.height, msg.width),
+                dtype=dtype,
+                buffer=msg.data,
+                strides=(msg.step, bytes_per_pixel),
+            ).copy()
+        except (TypeError, ValueError) as exc:
+            self.throttled_waiting_status(f"invalid image buffer: {exc}")
+            return None
+
+    def mask_to_bbox(self, mask, image_width, image_height):
+        pixels = int(np.count_nonzero(mask))
+        if pixels < self.min_mask_pixels:
+            return None
+
+        if cv2 is not None:
+            labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                mask.astype(np.uint8), 8)
+            if labels_count <= 1:
+                return None
+            component_index = self.choose_component(stats, image_width, image_height)
+            component_pixels = int(stats[component_index, cv2.CC_STAT_AREA])
+            if component_pixels < self.min_mask_pixels:
+                return None
+            x = int(stats[component_index, cv2.CC_STAT_LEFT])
+            y = int(stats[component_index, cv2.CC_STAT_TOP])
+            width = float(stats[component_index, cv2.CC_STAT_WIDTH])
+            height = float(stats[component_index, cv2.CC_STAT_HEIGHT])
+            return x, y, width, height, component_pixels
+
+        ys, xs = np.nonzero(mask)
+        if xs.size < self.min_mask_pixels:
+            return None
+        x_min = int(xs.min())
+        x_max = int(xs.max())
+        y_min = int(ys.min())
+        y_max = int(ys.max())
+        return x_min, y_min, float(x_max - x_min + 1), float(y_max - y_min + 1), pixels
+
+    def choose_component(self, stats, image_width, image_height):
+        if not self.prefer_center:
+            return 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+
+        image_center_x = 0.5 * float(image_width)
+        image_center_y = 0.5 * float(image_height)
+        image_diag = max(1.0, float(np.hypot(image_width, image_height)))
+        best_index = 1
+        best_score = -1.0
+
+        for index in range(1, stats.shape[0]):
+            area = float(stats[index, cv2.CC_STAT_AREA])
+            if area < self.min_mask_pixels:
+                continue
+            x = float(stats[index, cv2.CC_STAT_LEFT])
+            y = float(stats[index, cv2.CC_STAT_TOP])
+            width = float(stats[index, cv2.CC_STAT_WIDTH])
+            height = float(stats[index, cv2.CC_STAT_HEIGHT])
+            center_x = x + 0.5 * width
+            center_y = y + 0.5 * height
+            center_distance = np.hypot(center_x - image_center_x, center_y - image_center_y) / image_diag
+            score = area * (1.0 - min(0.85, center_distance))
+            if score > best_score:
+                best_score = score
+                best_index = index
+
+        return best_index
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -181,7 +545,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":
