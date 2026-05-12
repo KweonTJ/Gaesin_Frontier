@@ -1,17 +1,18 @@
 csrt_ibvs_node:
   ros__parameters:
-    # Camera topics. Change these to match `ros2 topic list` on your robot.
-    image_topic: /camera/color/image_raw
+    # Use the depth stream for real-robot front tracking because the Astra color
+    # publisher can be advertised without delivering frames on this platform.
+    image_topic: /camera/depth/image_raw
     depth_topic: /camera/depth/image_raw
-    camera_info_topic: /camera/color/camera_info
+    camera_info_topic: /camera/depth/camera_info
 
-    # A bbox message is Float32MultiArray: [x, y, width, height] in RGB image pixels.
+    # A bbox message is Float32MultiArray: [x, y, width, height] in tracker image pixels.
     init_bbox_topic: /target/init_bbox
     tracked_bbox_topic: /target/tracked_bbox
 
     # TurtleBot3 base command.
     cmd_vel_topic: /cmd_vel
-    enable_cmd_vel: true
+    enable_cmd_vel: false
 
     # Keep arm commands off until MoveIt Servo/OpenManipulator-X is configured.
     enable_arm_twist: false
@@ -26,7 +27,7 @@ csrt_ibvs_node:
     use_depth: true
     use_area_fallback: true
     stop_when_lost: true
-    allow_reverse: true
+    allow_reverse: false
     loss_frame_limit: 8
     watchdog_timeout_s: 0.7
     min_bbox_size_px: 12

@@ -91,7 +91,8 @@ def generate_launch_description():
             "world": world,
             "gz_args": gz_args,
             "start_tracker": "true",
-            "start_eef_tracker": "true",
+            "start_eef_tracker": "false",
+            "start_eef_ibvs_feature": "true",
             "start_servo": "false",
             "start_mp_control": "false",
             "control_start_delay": "1.0",
@@ -370,7 +371,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "follower_x",
-            default_value="-0.45",
+            default_value="-0.47",
             description="Follower visualization initial x offset from the leader reference frame.",
         ),
         DeclareLaunchArgument(
@@ -385,12 +386,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "follower_distance",
-            default_value="0.45",
+            default_value="0.47",
             description="Target IMU-to-IMU following distance behind the leader in meters.",
         ),
         DeclareLaunchArgument(
             "follower_handoff_distance",
-            default_value="0.45",
+            default_value="0.47",
             description="IMU-to-IMU follower spacing used while the leader places cargo on the follower deck.",
         ),
         DeclareLaunchArgument(

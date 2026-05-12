@@ -53,14 +53,21 @@ class AutoInitBbox(Node):
         self.depth_near_percentile = float(
             self.declare_parameter("depth_near_percentile", 8.0).value)
         self.depth_band_m = float(self.declare_parameter("depth_band_m", 0.08).value)
+        self.box_depth_band_m = float(self.declare_parameter("box_depth_band_m", 0.08).value)
         self.box_min_fill_ratio = float(self.declare_parameter("box_min_fill_ratio", 0.45).value)
         self.box_max_depth_std_m = float(self.declare_parameter("box_max_depth_std_m", 0.08).value)
+        self.box_max_center_distance_ratio = float(
+            self.declare_parameter("box_max_center_distance_ratio", 0.24).value)
         self.box_center_weight = float(self.declare_parameter("box_center_weight", 0.55).value)
         self.box_area_weight = float(self.declare_parameter("box_area_weight", 0.30).value)
         self.box_depth_weight = float(self.declare_parameter("box_depth_weight", 0.15).value)
 
         self.publish_repeat = int(self.declare_parameter("publish_repeat", 5).value)
         self.repeat_period_s = float(self.declare_parameter("repeat_period_s", 0.12).value)
+        self.continuous_publish = bool(
+            self.declare_parameter("continuous_publish", False).value)
+        self.continuous_publish_period_s = float(
+            self.declare_parameter("continuous_publish_period_s", 0.5).value)
         self.timeout_s = float(self.declare_parameter("timeout_s", 0.0).value)
 
         self.red_min = int(self.declare_parameter("red_min", 80).value)
@@ -84,6 +91,7 @@ class AutoInitBbox(Node):
 
         self.start_time = time.monotonic()
         self.published = False
+        self.last_publish_time = 0.0
         self.last_warn_time = 0.0
         self.logged_first_image = False
         self.last_status = ""
@@ -99,7 +107,7 @@ class AutoInitBbox(Node):
         self.get_logger().info(text)
 
     def on_heartbeat(self):
-        if self.published:
+        if self.published and not self.continuous_publish:
             return
         if self.last_status:
             msg = String()
@@ -107,14 +115,22 @@ class AutoInitBbox(Node):
             self.status_pub.publish(msg)
 
     def on_timeout(self):
-        if self.published or self.timeout_s <= 0.0:
+        if (self.published and not self.continuous_publish) or self.timeout_s <= 0.0:
             return
         if time.monotonic() - self.start_time > self.timeout_s:
             self.publish_status("timeout waiting for auto init bbox target")
             self.published = True
 
     def on_image(self, msg):
-        if self.published:
+        if self.published and not self.continuous_publish:
+            return
+
+        now = time.monotonic()
+        if (
+            self.published
+            and self.continuous_publish
+            and now - self.last_publish_time < self.continuous_publish_period_s
+        ):
             return
 
         bbox = None
@@ -172,6 +188,7 @@ class AutoInitBbox(Node):
         bbox_msg = [float(x_min), float(y_min), width, height]
         self.publish_status(f"auto init bbox detected: {bbox_msg}; pixels={pixels}")
         self.publish_bbox_repeated(bbox_msg)
+        self.last_publish_time = time.monotonic()
         self.published = True
 
     def throttled_waiting_status(self, reason):
@@ -342,13 +359,25 @@ class AutoInitBbox(Node):
             (depth <= self.depth_max_m)
         )
         valid = self.apply_roi(valid, msg.width, msg.height)
-        if int(np.count_nonzero(valid)) < self.min_mask_pixels:
+        valid_count = int(np.count_nonzero(valid))
+        if valid_count < self.min_mask_pixels:
             self.throttled_waiting_status(
-                f"valid box depth pixels in ROI too small: {int(np.count_nonzero(valid))}")
+                f"valid box depth pixels in ROI too small: {valid_count}")
+            return None
+
+        valid_depth = depth[valid]
+        percentile = min(50.0, max(0.1, self.depth_near_percentile))
+        near_depth = float(np.percentile(valid_depth, percentile))
+        band = max(0.005, self.box_depth_band_m)
+        candidate_mask = valid & (depth <= near_depth + band)
+        candidate_count = int(np.count_nonzero(candidate_mask))
+        if candidate_count < self.min_mask_pixels:
+            self.throttled_waiting_status(
+                f"near-depth box pixels too small: {candidate_count} near={near_depth:.3f} band={band:.3f}")
             return None
 
         labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            valid.astype(np.uint8), 8)
+            candidate_mask.astype(np.uint8), 8)
         if labels_count <= 1:
             self.throttled_waiting_status("no box-like depth components")
             return None
@@ -398,6 +427,8 @@ class AutoInitBbox(Node):
             center_distance = np.hypot(
                 center_x - image_center_x,
                 center_y - image_center_y) / image_diag
+            if center_distance > self.box_max_center_distance_ratio:
+                continue
             center_score = 1.0 - min(1.0, center_distance)
             area_score = min(1.0, area_ratio / max(0.001, self.max_bbox_area_ratio))
             depth_score = 1.0 - min(1.0, depth_std / max(0.001, self.box_max_depth_std_m))
@@ -418,8 +449,8 @@ class AutoInitBbox(Node):
 
         x, y, width, height, pixels, fill_ratio, depth_std, score = best
         self.publish_status(
-            "box candidate: bbox=[{},{},{:.1f},{:.1f}] pixels={} fill={:.2f} depth_std={:.3f} score={:.2f}".format(
-                x, y, width, height, pixels, fill_ratio, depth_std, score))
+            "box candidate: bbox=[{},{},{:.1f},{:.1f}] pixels={} fill={:.2f} depth_std={:.3f} near={:.3f} band={:.3f} score={:.2f}".format(
+                x, y, width, height, pixels, fill_ratio, depth_std, near_depth, band, score))
         return x, y, width, height, pixels
 
     def apply_roi(self, mask, image_width, image_height):

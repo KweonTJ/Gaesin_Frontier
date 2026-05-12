@@ -62,8 +62,11 @@ def generate_launch_description():
     auto_init_depth_max_m = LaunchConfiguration("auto_init_depth_max_m")
     auto_init_depth_near_percentile = LaunchConfiguration("auto_init_depth_near_percentile")
     auto_init_depth_band_m = LaunchConfiguration("auto_init_depth_band_m")
+    auto_init_box_depth_band_m = LaunchConfiguration("auto_init_box_depth_band_m")
     auto_init_box_min_fill_ratio = LaunchConfiguration("auto_init_box_min_fill_ratio")
     auto_init_box_max_depth_std_m = LaunchConfiguration("auto_init_box_max_depth_std_m")
+    auto_init_box_max_center_distance_ratio = LaunchConfiguration(
+        "auto_init_box_max_center_distance_ratio")
     auto_init_box_center_weight = LaunchConfiguration("auto_init_box_center_weight")
     auto_init_box_area_weight = LaunchConfiguration("auto_init_box_area_weight")
     auto_init_box_depth_weight = LaunchConfiguration("auto_init_box_depth_weight")
@@ -76,6 +79,15 @@ def generate_launch_description():
     auto_eef_init_min_mask_pixels = LaunchConfiguration("auto_eef_init_min_mask_pixels")
     auto_eef_init_min_bbox_width_px = LaunchConfiguration("auto_eef_init_min_bbox_width_px")
     auto_eef_init_min_bbox_height_px = LaunchConfiguration("auto_eef_init_min_bbox_height_px")
+    auto_eef_init_max_bbox_area_ratio = LaunchConfiguration("auto_eef_init_max_bbox_area_ratio")
+    auto_eef_init_min_bbox_aspect_ratio = LaunchConfiguration(
+        "auto_eef_init_min_bbox_aspect_ratio")
+    auto_eef_init_max_bbox_aspect_ratio = LaunchConfiguration(
+        "auto_eef_init_max_bbox_aspect_ratio")
+    auto_eef_init_roi_min_x_ratio = LaunchConfiguration("auto_eef_init_roi_min_x_ratio")
+    auto_eef_init_roi_max_x_ratio = LaunchConfiguration("auto_eef_init_roi_max_x_ratio")
+    auto_eef_init_roi_min_y_ratio = LaunchConfiguration("auto_eef_init_roi_min_y_ratio")
+    auto_eef_init_roi_max_y_ratio = LaunchConfiguration("auto_eef_init_roi_max_y_ratio")
     start_eef_camera_driver = LaunchConfiguration("start_eef_camera_driver")
     eef_camera_video_device = LaunchConfiguration("eef_camera_video_device")
     eef_camera_frame_id = LaunchConfiguration("eef_camera_frame_id")
@@ -188,19 +200,24 @@ def generate_launch_description():
             "depth_max_m": ParameterValue(auto_init_depth_max_m, value_type=float),
             "depth_near_percentile": ParameterValue(auto_init_depth_near_percentile, value_type=float),
             "depth_band_m": ParameterValue(auto_init_depth_band_m, value_type=float),
+            "box_depth_band_m": ParameterValue(auto_init_box_depth_band_m, value_type=float),
             "box_min_fill_ratio": ParameterValue(auto_init_box_min_fill_ratio, value_type=float),
             "box_max_depth_std_m": ParameterValue(auto_init_box_max_depth_std_m, value_type=float),
+            "box_max_center_distance_ratio": ParameterValue(
+                auto_init_box_max_center_distance_ratio, value_type=float),
             "box_center_weight": ParameterValue(auto_init_box_center_weight, value_type=float),
             "box_area_weight": ParameterValue(auto_init_box_area_weight, value_type=float),
             "box_depth_weight": ParameterValue(auto_init_box_depth_weight, value_type=float),
+            "continuous_publish": True,
+            "continuous_publish_period_s": 0.5,
         }],
         condition=IfCondition(start_auto_init_bbox),
     )
 
-    auto_eef_init_bbox_node = Node(
+    eef_ibvs_feature_node = Node(
         package="mp_control",
         executable="auto_init_bbox.py",
-        name="auto_eef_init_bbox",
+        name="eef_ibvs_feature",
         output="screen",
         parameters=[{
             "image_topic": auto_eef_init_bbox_image_topic,
@@ -210,13 +227,13 @@ def generate_launch_description():
             "min_mask_pixels": ParameterValue(auto_eef_init_min_mask_pixels, value_type=int),
             "min_bbox_width_px": ParameterValue(auto_eef_init_min_bbox_width_px, value_type=float),
             "min_bbox_height_px": ParameterValue(auto_eef_init_min_bbox_height_px, value_type=float),
-            "max_bbox_area_ratio": ParameterValue(auto_init_max_bbox_area_ratio, value_type=float),
-            "min_bbox_aspect_ratio": ParameterValue(auto_init_min_bbox_aspect_ratio, value_type=float),
-            "max_bbox_aspect_ratio": ParameterValue(auto_init_max_bbox_aspect_ratio, value_type=float),
-            "roi_min_x_ratio": ParameterValue(auto_init_roi_min_x_ratio, value_type=float),
-            "roi_max_x_ratio": ParameterValue(auto_init_roi_max_x_ratio, value_type=float),
-            "roi_min_y_ratio": ParameterValue(auto_init_roi_min_y_ratio, value_type=float),
-            "roi_max_y_ratio": ParameterValue(auto_init_roi_max_y_ratio, value_type=float),
+            "max_bbox_area_ratio": ParameterValue(auto_eef_init_max_bbox_area_ratio, value_type=float),
+            "min_bbox_aspect_ratio": ParameterValue(auto_eef_init_min_bbox_aspect_ratio, value_type=float),
+            "max_bbox_aspect_ratio": ParameterValue(auto_eef_init_max_bbox_aspect_ratio, value_type=float),
+            "roi_min_x_ratio": ParameterValue(auto_eef_init_roi_min_x_ratio, value_type=float),
+            "roi_max_x_ratio": ParameterValue(auto_eef_init_roi_max_x_ratio, value_type=float),
+            "roi_min_y_ratio": ParameterValue(auto_eef_init_roi_min_y_ratio, value_type=float),
+            "roi_max_y_ratio": ParameterValue(auto_eef_init_roi_max_y_ratio, value_type=float),
             "timeout_s": ParameterValue(auto_init_timeout_s, value_type=float),
             "black_max": ParameterValue(auto_init_black_max, value_type=int),
             "black_min_contrast": ParameterValue(auto_init_black_min_contrast, value_type=int),
@@ -227,11 +244,16 @@ def generate_launch_description():
             "depth_max_m": ParameterValue(auto_init_depth_max_m, value_type=float),
             "depth_near_percentile": ParameterValue(auto_init_depth_near_percentile, value_type=float),
             "depth_band_m": ParameterValue(auto_init_depth_band_m, value_type=float),
+            "box_depth_band_m": ParameterValue(auto_init_box_depth_band_m, value_type=float),
             "box_min_fill_ratio": ParameterValue(auto_init_box_min_fill_ratio, value_type=float),
             "box_max_depth_std_m": ParameterValue(auto_init_box_max_depth_std_m, value_type=float),
+            "box_max_center_distance_ratio": ParameterValue(
+                auto_init_box_max_center_distance_ratio, value_type=float),
             "box_center_weight": ParameterValue(auto_init_box_center_weight, value_type=float),
             "box_area_weight": ParameterValue(auto_init_box_area_weight, value_type=float),
             "box_depth_weight": ParameterValue(auto_init_box_depth_weight, value_type=float),
+            "continuous_publish": True,
+            "continuous_publish_period_s": 0.2,
         }],
         condition=IfCondition(start_auto_eef_init_bbox),
     )
@@ -338,12 +360,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "start_tracker",
             default_value="true",
-            description="Launch the base RGB-D object tracker.",
+            description="Launch the front Astra RGB-D/depth tracker used for primary object judgement.",
         ),
         DeclareLaunchArgument(
             "start_eef_tracker",
-            default_value="true",
-            description="Launch the near-field end-effector tracker when the EEF USB camera image is available.",
+            default_value="false",
+            description="Optional legacy EEF CSRT tracker. Keep false for the real robot; EEF uses IBVS visual-feature correction.",
         ),
         DeclareLaunchArgument(
             "start_servo",
@@ -372,7 +394,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "start_domain_bridge",
-            default_value="false",
+            default_value="true",
             description="Start the optional leader-to-follower domain bridge.",
         ),
         DeclareLaunchArgument(
@@ -388,7 +410,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "auto_init_bbox_image_topic",
             default_value="/camera/depth/image_raw",
-            description="Depth image topic used for automatic box initial bbox detection.",
+            description="Front Astra depth image topic used for automatic primary box detection.",
         ),
         DeclareLaunchArgument(
             "auto_init_bbox_topic",
@@ -422,7 +444,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_max_bbox_area_ratio",
-            default_value="0.25",
+            default_value="0.08",
             description="Maximum bbox area ratio allowed for automatic box detection.",
         ),
         DeclareLaunchArgument(
@@ -506,6 +528,11 @@ def generate_launch_description():
             description="Depth band above the near percentile used by depth_near detection.",
         ),
         DeclareLaunchArgument(
+            "auto_init_box_depth_band_m",
+            default_value="0.08",
+            description="Depth band above the near percentile used by box detection.",
+        ),
+        DeclareLaunchArgument(
             "auto_init_box_min_fill_ratio",
             default_value="0.25",
             description="Minimum filled-pixel ratio inside a depth component bbox for box detection.",
@@ -514,6 +541,11 @@ def generate_launch_description():
             "auto_init_box_max_depth_std_m",
             default_value="0.16",
             description="Maximum depth standard deviation inside a box candidate.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_box_max_center_distance_ratio",
+            default_value="0.24",
+            description="Maximum normalized distance from image center for a box candidate.",
         ),
         DeclareLaunchArgument(
             "auto_init_box_center_weight",
@@ -532,8 +564,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "start_auto_eef_init_bbox",
-            default_value="false",
-            description="Automatically detect a target from the EEF RGB camera.",
+            default_value="true",
+            description="Start the EEF visual-feature detector used by near-field IBVS correction.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_bbox_start_delay",
@@ -547,33 +579,68 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_eef_init_bbox_topic",
-            default_value="/target/eef_init_bbox",
-            description="Initial bbox topic published for the EEF tracker.",
+            default_value="/target/eef_ibvs_bbox",
+            description="Continuous EEF visual-feature bbox topic consumed directly by mp_control IBVS correction.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_bbox_status_topic",
-            default_value="/target/auto_eef_init_bbox_status",
-            description="Status topic for EEF automatic bbox detection.",
+            default_value="/target/eef_ibvs_feature_status",
+            description="Status topic for EEF visual-feature detection.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_color_mode",
-            default_value="black",
-            description="Target appearance to detect from the EEF RGB camera.",
+            default_value="auto",
+            description="Target visual-feature mode for the EEF RGB camera.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_min_mask_pixels",
-            default_value="250",
+            default_value="120",
             description="Minimum colored pixel count required for EEF bbox initialization.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_min_bbox_width_px",
-            default_value="12.0",
+            default_value="8.0",
             description="Minimum EEF detected bbox width in pixels.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_min_bbox_height_px",
-            default_value="12.0",
+            default_value="8.0",
             description="Minimum EEF detected bbox height in pixels.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_max_bbox_area_ratio",
+            default_value="0.65",
+            description="Maximum image-area ratio allowed for EEF visual-feature detection.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_min_bbox_aspect_ratio",
+            default_value="0.15",
+            description="Minimum bbox width/height ratio allowed for EEF visual-feature detection.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_max_bbox_aspect_ratio",
+            default_value="6.0",
+            description="Maximum bbox width/height ratio allowed for EEF visual-feature detection.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_roi_min_x_ratio",
+            default_value="0.0",
+            description="Left boundary of the EEF visual-feature ROI as an image-width ratio.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_roi_max_x_ratio",
+            default_value="1.0",
+            description="Right boundary of the EEF visual-feature ROI as an image-width ratio.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_roi_min_y_ratio",
+            default_value="0.0",
+            description="Top boundary of the EEF visual-feature ROI as an image-height ratio.",
+        ),
+        DeclareLaunchArgument(
+            "auto_eef_init_roi_max_y_ratio",
+            default_value="1.0",
+            description="Bottom boundary of the EEF visual-feature ROI as an image-height ratio.",
         ),
         DeclareLaunchArgument(
             "start_eef_camera_driver",
@@ -618,7 +685,7 @@ def generate_launch_description():
         ),
         TimerAction(
             period=auto_eef_init_bbox_start_delay,
-            actions=[auto_eef_init_bbox_node],
+            actions=[eef_ibvs_feature_node],
             condition=IfCondition(start_auto_eef_init_bbox),
         ),
     ])

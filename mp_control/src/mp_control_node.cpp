@@ -106,7 +106,7 @@ public:
     cargo_current_id_pub_ =
       create_publisher<std_msgs::msg::String>(cargo_current_id_topic_, current_id_qos);
     eef_init_bbox_pub_ =
-      create_publisher<std_msgs::msg::Float32MultiArray>(eef_init_bbox_topic_, default_qos);
+      create_publisher<std_msgs::msg::Float32MultiArray>(eef_init_bbox_topic_, init_bbox_qos);
     gripper_client_ = rclcpp_action::create_client<GripperCommand>(this, gripper_action_name_);
     servo_start_client_ = create_client<Trigger>("/servo_node/start_servo");
 
@@ -340,6 +340,9 @@ private:
     }
 
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!eef_refinement_requested_) {
+      return;
+    }
     latest_eef_bbox_ = Bbox{
       static_cast<double>(msg->data[0]),
       static_cast<double>(msg->data[1]),
@@ -390,6 +393,12 @@ private:
     done_ = false;
     close_sent_ = false;
     open_sent_ = false;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      eef_refinement_requested_ = false;
+      latest_eef_bbox_.reset();
+    }
+    last_eef_init_bbox_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     stable_cycles_ = 0;
     stage_ = GraspStage::DEPTH_APPROACH;
     assignCargoId();
@@ -408,6 +417,11 @@ private:
   {
     active_ = false;
     done_ = false;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      eef_refinement_requested_ = false;
+      latest_eef_bbox_.reset();
+    }
     stable_cycles_ = 0;
     stage_ = GraspStage::DEPTH_APPROACH;
     publishStop();
@@ -519,6 +533,7 @@ private:
     std::optional<Bbox> eef_bbox;
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
+      eef_refinement_requested_ = true;
       if (latest_eef_camera_info_) {
         info = *latest_eef_camera_info_;
       } else {
@@ -539,7 +554,7 @@ private:
 
     if (!auto_init_eef_tracker_from_object_) {
       publishStop();
-      publishStatus("waiting for end-effector tracker bbox near object");
+      publishStatus("waiting for end-effector visual feature bbox near object");
       return false;
     }
 
@@ -552,7 +567,7 @@ private:
     }
 
     publishStop();
-    publishStatus("waiting for end-effector tracker bbox near object");
+    publishStatus("waiting for end-effector visual feature bbox near object");
     return false;
   }
 
@@ -636,7 +651,7 @@ private:
       std::lock_guard<std::mutex> lock(data_mutex_);
       if (!latest_eef_bbox_) {
         publishStop();
-        publishStatus("waiting for end-effector camera bbox");
+        publishStatus("waiting for end-effector visual feature bbox");
         return;
       }
       bbox = *latest_eef_bbox_;
@@ -655,7 +670,7 @@ private:
 
     if ((now() - bbox.stamp).seconds() > max_target_age_s_) {
       publishStop();
-      publishStatus("waiting for fresh end-effector camera bbox");
+      publishStatus("waiting for fresh end-effector visual feature bbox");
       return;
     }
 
@@ -702,6 +717,10 @@ private:
         }
         done_ = true;
         active_ = false;
+        {
+          std::lock_guard<std::mutex> lock(data_mutex_);
+          eef_refinement_requested_ = false;
+        }
         publishStatus("eef camera refined grasp reached; width-aware gripper command sent", true);
       } else {
         publishStatus("eef camera aligned; holding before closing");
@@ -1171,6 +1190,7 @@ private:
   bool done_{false};
   bool open_sent_{false};
   bool close_sent_{false};
+  bool eef_refinement_requested_{false};
   GraspStage stage_{GraspStage::DEPTH_APPROACH};
   int stable_cycles_{0};
   rclcpp::Time last_status_stamp_;
