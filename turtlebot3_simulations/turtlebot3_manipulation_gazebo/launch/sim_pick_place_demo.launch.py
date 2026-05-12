@@ -253,7 +253,7 @@ def generate_launch_description():
             {"sync_gazebo_entity": True},
             {"gazebo_set_pose_service": "/world/default/set_pose"},
             {"gazebo_entity_name": follower_gazebo_entity_name},
-            {"gazebo_world_origin_xyz": [-2.0, -0.5, 0.0]},
+            {"gazebo_world_origin_xyz": [-2.12, -0.5, 0.0]},
             {"gazebo_pose_z_m": follower_gazebo_z},
             {"gazebo_pose_update_period_s": 0.033},
             {"gazebo_pose_smoothing_alpha": 0.35},
@@ -267,8 +267,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             "leader_domain_id",
-            default_value="10",
-            description="ROS_DOMAIN_ID used by the leader simulation side.",
+            default_value="25",
+            description="ROS_DOMAIN_ID used by the leader simulation side and host monitor bridge.",
         ),
         DeclareLaunchArgument(
             "world",
@@ -306,7 +306,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "base_approach_distance",
-            default_value="0.28",
+            default_value="0.30",
             description="Meters to drive before grasping. Matches the hybrid depth simulation desired depth; object pose is generated from the post-drive grasp pose.",
         ),
         DeclareLaunchArgument(
@@ -371,7 +371,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "follower_x",
-            default_value="-0.47",
+            default_value="-0.45",
             description="Follower visualization initial x offset from the leader reference frame.",
         ),
         DeclareLaunchArgument(
@@ -386,12 +386,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "follower_distance",
-            default_value="0.47",
+            default_value="0.45",
             description="Target IMU-to-IMU following distance behind the leader in meters.",
         ),
         DeclareLaunchArgument(
             "follower_handoff_distance",
-            default_value="0.47",
+            default_value="0.45",
             description="IMU-to-IMU follower spacing used while the leader places cargo on the follower deck.",
         ),
         DeclareLaunchArgument(
@@ -462,7 +462,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "start_domain_bridge",
             default_value="true",
-            description="Bridge /leader topics from leader domain 10 to follower domain 20.",
+            description="Bridge /leader topics from the leader simulation domain to the follower domain.",
         ),
         SetEnvironmentVariable(
             "GZ_SIM_RESOURCE_PATH",
