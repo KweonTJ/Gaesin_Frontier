@@ -108,6 +108,11 @@ private:
   bool publish_debug_image_{true};
   bool stop_when_lost_{true};
   bool allow_reverse_{true};
+  bool reinitialize_while_tracking_{false};
+  bool force_straight_approach_{false};
+  bool enable_base_yaw_{false};
+  double reinit_min_iou_{0.02};
+  double reinit_max_center_jump_ratio_{0.75};
   int loss_frame_limit_{8};
   int min_bbox_size_px_{12};
   double watchdog_timeout_s_{0.7};
@@ -129,12 +134,17 @@ private:
   double depth_deadband_m_{0.035};
   double area_deadband_ratio_{0.01};
   double approach_yaw_gate_norm_{0.28};
+  double straight_approach_depth_m_{1.2};
+  double min_forward_approach_x_{0.0};
   double max_linear_x_{0.12};
   double max_angular_z_{0.55};
   double max_arm_linear_{0.025};
 
   // Depth parameters
   int depth_roi_radius_px_{6};
+  double depth_bbox_inner_scale_{0.7};
+  double depth_sample_percentile_{25.0};
+  int depth_min_valid_pixels_{5};
   double depth_unit_scale_{0.001};
   double min_valid_depth_m_{0.12};
   double max_valid_depth_m_{3.0};
@@ -168,6 +178,7 @@ private:
 
   mutable std::mutex bbox_mutex_;
   std::optional<cv::Rect> pending_init_bbox_;
+  std::optional<cv::Rect> last_tracked_bbox_;
 
   mutable std::mutex depth_mutex_;
   std::optional<DepthSample> latest_depth_;

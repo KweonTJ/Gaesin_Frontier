@@ -19,6 +19,32 @@ namespace hybrid_csrt_ibvs
 namespace
 {
 constexpr char kBgr8[] = "bgr8";
+
+double rectIou(const cv::Rect & a, const cv::Rect & b)
+{
+  const cv::Rect intersection = a & b;
+  const double intersection_area = static_cast<double>(intersection.area());
+  const double union_area = static_cast<double>(a.area() + b.area()) - intersection_area;
+  if (union_area <= 0.0) {
+    return 0.0;
+  }
+  return intersection_area / union_area;
+}
+
+double centerJumpRatio(const cv::Rect & a, const cv::Rect & b)
+{
+  const double ax = static_cast<double>(a.x) + 0.5 * static_cast<double>(a.width);
+  const double ay = static_cast<double>(a.y) + 0.5 * static_cast<double>(a.height);
+  const double bx = static_cast<double>(b.x) + 0.5 * static_cast<double>(b.width);
+  const double by = static_cast<double>(b.y) + 0.5 * static_cast<double>(b.height);
+  const double distance = std::hypot(ax - bx, ay - by);
+  const double scale = std::max(
+    1.0,
+    std::hypot(
+      static_cast<double>(std::max(a.width, b.width)),
+      static_cast<double>(std::max(a.height, b.height))));
+  return distance / scale;
+}
 }
 
 CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
@@ -105,6 +131,11 @@ void CsrtIbvsNode::readParameters()
   publish_debug_image_ = declare_parameter<bool>("publish_debug_image", true);
   stop_when_lost_ = declare_parameter<bool>("stop_when_lost", true);
   allow_reverse_ = declare_parameter<bool>("allow_reverse", true);
+  reinitialize_while_tracking_ = declare_parameter<bool>("reinitialize_while_tracking", false);
+  force_straight_approach_ = declare_parameter<bool>("force_straight_approach", false);
+  enable_base_yaw_ = declare_parameter<bool>("enable_base_yaw", false);
+  reinit_min_iou_ = declare_parameter<double>("reinit_min_iou", 0.02);
+  reinit_max_center_jump_ratio_ = declare_parameter<double>("reinit_max_center_jump_ratio", 0.75);
   loss_frame_limit_ = declare_parameter<int>("loss_frame_limit", 8);
   min_bbox_size_px_ = declare_parameter<int>("min_bbox_size_px", 12);
   watchdog_timeout_s_ = declare_parameter<double>("watchdog_timeout_s", 0.7);
@@ -125,11 +156,16 @@ void CsrtIbvsNode::readParameters()
   depth_deadband_m_ = declare_parameter<double>("depth_deadband_m", 0.035);
   area_deadband_ratio_ = declare_parameter<double>("area_deadband_ratio", 0.01);
   approach_yaw_gate_norm_ = declare_parameter<double>("approach_yaw_gate_norm", 0.28);
+  straight_approach_depth_m_ = declare_parameter<double>("straight_approach_depth_m", 1.2);
+  min_forward_approach_x_ = declare_parameter<double>("min_forward_approach_x", 0.0);
   max_linear_x_ = declare_parameter<double>("max_linear_x", 0.12);
   max_angular_z_ = declare_parameter<double>("max_angular_z", 0.55);
   max_arm_linear_ = declare_parameter<double>("max_arm_linear", 0.025);
 
   depth_roi_radius_px_ = declare_parameter<int>("depth_roi_radius_px", 6);
+  depth_bbox_inner_scale_ = declare_parameter<double>("depth_bbox_inner_scale", 0.7);
+  depth_sample_percentile_ = declare_parameter<double>("depth_sample_percentile", 25.0);
+  depth_min_valid_pixels_ = declare_parameter<int>("depth_min_valid_pixels", 5);
   depth_unit_scale_ = declare_parameter<double>("depth_unit_scale", 0.001);
   min_valid_depth_m_ = declare_parameter<double>("min_valid_depth_m", 0.12);
   max_valid_depth_m_ = declare_parameter<double>("max_valid_depth_m", 3.0);
@@ -142,6 +178,13 @@ void CsrtIbvsNode::readParameters()
   max_linear_x_ = std::max(0.0, max_linear_x_);
   max_angular_z_ = std::max(0.0, max_angular_z_);
   max_arm_linear_ = std::max(0.0, max_arm_linear_);
+  straight_approach_depth_m_ = std::max(0.0, straight_approach_depth_m_);
+  min_forward_approach_x_ = std::max(0.0, min_forward_approach_x_);
+  reinit_min_iou_ = clampValue(reinit_min_iou_, 0.0, 1.0);
+  reinit_max_center_jump_ratio_ = std::max(0.01, reinit_max_center_jump_ratio_);
+  depth_bbox_inner_scale_ = clampValue(depth_bbox_inner_scale_, 0.1, 1.0);
+  depth_sample_percentile_ = clampValue(depth_sample_percentile_, 0.0, 100.0);
+  depth_min_valid_pixels_ = std::max(1, depth_min_valid_pixels_);
 }
 
 void CsrtIbvsNode::onInitBbox(const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg)
@@ -161,17 +204,37 @@ void CsrtIbvsNode::onInitBbox(const std_msgs::msg::Float32MultiArray::ConstShare
     return;
   }
 
-  if (state_ == TrackerState::TRACKING && hasTracker()) {
-    publishStatus("tracking active; ignoring auto init bbox");
-    return;
-  }
+  const cv::Rect new_bbox(x, y, w, h);
 
   {
     std::lock_guard<std::mutex> lock(bbox_mutex_);
-    pending_init_bbox_ = cv::Rect(x, y, w, h);
+    if (state_ == TrackerState::TRACKING && hasTracker()) {
+      if (!reinitialize_while_tracking_) {
+        publishStatus("tracking active; ignoring new init bbox");
+        return;
+      }
+
+      if (last_tracked_bbox_) {
+        const double iou = rectIou(*last_tracked_bbox_, new_bbox);
+        const double jump = centerJumpRatio(*last_tracked_bbox_, new_bbox);
+        if (iou < reinit_min_iou_ && jump > reinit_max_center_jump_ratio_) {
+          std::ostringstream status;
+          status << "tracking active; ignoring unrelated init bbox"
+                 << " iou=" << std::fixed << std::setprecision(2) << iou
+                 << " jump=" << std::fixed << std::setprecision(2) << jump;
+          publishStatus(status.str());
+          return;
+        }
+      }
+    }
+
+    pending_init_bbox_ = new_bbox;
   }
 
-  publishStatus("bbox received; tracker will initialize on the next image", true);
+  publishStatus(
+    state_ == TrackerState::TRACKING ?
+    "bbox correction received; tracker will refresh on the next image" :
+    "bbox received; tracker will initialize on the next image");
 }
 
 void CsrtIbvsNode::onCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg)
@@ -283,6 +346,10 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   lost_count_ = 0;
   last_track_stamp_ = now();
   state_ = TrackerState::TRACKING;
+  {
+    std::lock_guard<std::mutex> lock(bbox_mutex_);
+    last_tracked_bbox_ = *clipped_box;
+  }
 
   const auto ibvs = computeIbvsCommand(*clipped_box, frame.size(), stamp);
 
@@ -317,10 +384,11 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   if (ibvs.depth_m) {
     status << (*ibvs.depth_m - desired_depth_m_);
   } else {
-    status << "area";
+    status << (use_area_fallback_ ? "area" : "no_depth_in_bbox");
   }
   status << " vx=" << ibvs.base_cmd.linear.x
-         << " wz=" << ibvs.base_cmd.angular.z;
+         << " wz=" << ibvs.base_cmd.angular.z
+         << " yaw_enabled=" << (enable_base_yaw_ ? "true" : "false");
   publishStatus(status.str());
 }
 
@@ -450,6 +518,10 @@ bool CsrtIbvsNode::initializeTracker(const cv::Mat & frame, const cv::Rect & bbo
     lost_count_ = 0;
     state_ = TrackerState::TRACKING;
     last_track_stamp_ = now();
+    {
+      std::lock_guard<std::mutex> lock(bbox_mutex_);
+      last_tracked_bbox_ = bbox;
+    }
     publishStatus(std::string(trackerBackendName()) + " initialized", true);
     return true;
   } catch (const cv::Exception & ex) {
@@ -602,6 +674,9 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
 
   double linear_x = 0.0;
   result.depth_m = estimateDepthMeters(bbox, image_size, stamp);
+  const bool straight_depth_approach =
+    force_straight_approach_ &&
+    (!result.depth_m || straight_approach_depth_m_ <= 0.0 || *result.depth_m <= straight_approach_depth_m_);
 
   if (result.depth_m) {
     if (*result.depth_m < emergency_stop_depth_m_) {
@@ -619,15 +694,25 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
     if (std::abs(area_error) > area_deadband_ratio_) {
       linear_x = area_gain_ * area_error;
     }
+  } else {
+    angular_z = 0.0;
   }
 
-  if (linear_x > 0.0 && approach_yaw_gate_norm_ > 1e-6) {
+  if (straight_depth_approach) {
+    angular_z = 0.0;
+    if (linear_x > 0.0 && min_forward_approach_x_ > 0.0) {
+      linear_x = std::max(linear_x, min_forward_approach_x_);
+    }
+  } else if (linear_x > 0.0 && approach_yaw_gate_norm_ > 1e-6) {
     const double gate = clampValue(1.0 - std::abs(result.x_error_norm) / approach_yaw_gate_norm_, 0.0, 1.0);
     linear_x *= gate;
   }
 
   if (!allow_reverse_ && linear_x < 0.0) {
     linear_x = 0.0;
+  }
+  if (!enable_base_yaw_) {
+    angular_z = 0.0;
   }
 
   result.base_cmd.linear.x = clampValue(linear_x, allow_reverse_ ? -max_linear_x_ : 0.0, max_linear_x_);
@@ -683,17 +768,20 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
     }
   }
 
-  const double scale_x = static_cast<double>(sample->image.cols) / static_cast<double>(std::max(1, image_size.width));
-  const double scale_y = static_cast<double>(sample->image.rows) / static_cast<double>(std::max(1, image_size.height));
-  const int center_x = static_cast<int>(std::lround((bbox.x + 0.5 * bbox.width) * scale_x));
-  const int center_y = static_cast<int>(std::lround((bbox.y + 0.5 * bbox.height) * scale_y));
-
   const cv::Rect depth_bounds(0, 0, sample->image.cols, sample->image.rows);
+  const double scale_x =
+    static_cast<double>(sample->image.cols) / static_cast<double>(std::max(1, image_size.width));
+  const double scale_y =
+    static_cast<double>(sample->image.rows) / static_cast<double>(std::max(1, image_size.height));
+  const double center_x = (static_cast<double>(bbox.x) + 0.5 * static_cast<double>(bbox.width)) * scale_x;
+  const double center_y = (static_cast<double>(bbox.y) + 0.5 * static_cast<double>(bbox.height)) * scale_y;
+  const double roi_width = std::max(1.0, static_cast<double>(bbox.width) * scale_x * depth_bbox_inner_scale_);
+  const double roi_height = std::max(1.0, static_cast<double>(bbox.height) * scale_y * depth_bbox_inner_scale_);
   const cv::Rect roi(
-    center_x - depth_roi_radius_px_,
-    center_y - depth_roi_radius_px_,
-    2 * depth_roi_radius_px_ + 1,
-    2 * depth_roi_radius_px_ + 1);
+    static_cast<int>(std::floor(center_x - 0.5 * roi_width)),
+    static_cast<int>(std::floor(center_y - 0.5 * roi_height)),
+    static_cast<int>(std::ceil(roi_width)),
+    static_cast<int>(std::ceil(roi_height)));
   const cv::Rect clipped_roi = roi & depth_bounds;
   if (clipped_roi.empty()) {
     return std::nullopt;
@@ -701,9 +789,10 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
 
   std::vector<double> valid_depths;
   valid_depths.reserve(static_cast<size_t>(clipped_roi.width * clipped_roi.height));
+  const int step = std::max(1, std::min(clipped_roi.width, clipped_roi.height) / 32);
 
-  for (int r = clipped_roi.y; r < clipped_roi.y + clipped_roi.height; ++r) {
-    for (int c = clipped_roi.x; c < clipped_roi.x + clipped_roi.width; ++c) {
+  for (int r = clipped_roi.y; r < clipped_roi.y + clipped_roi.height; r += step) {
+    for (int c = clipped_roi.x; c < clipped_roi.x + clipped_roi.width; c += step) {
       const auto meters = pixelToMeters(sample->image, sample->encoding, r, c);
       if (meters) {
         valid_depths.push_back(*meters);
@@ -711,12 +800,16 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
     }
   }
 
-  if (valid_depths.empty()) {
+  if (static_cast<int>(valid_depths.size()) < depth_min_valid_pixels_) {
     return std::nullopt;
   }
 
   std::sort(valid_depths.begin(), valid_depths.end());
-  return valid_depths[valid_depths.size() / 2];
+  const double ratio = depth_sample_percentile_ / 100.0;
+  const size_t index = std::min(
+    valid_depths.size() - 1,
+    static_cast<size_t>(std::lround(ratio * static_cast<double>(valid_depths.size() - 1))));
+  return valid_depths[index];
 }
 
 std::optional<double> CsrtIbvsNode::pixelToMeters(
@@ -776,14 +869,10 @@ void CsrtIbvsNode::publishDebugImage(
 
   cv::Mat debug = frame.clone();
   const cv::Point target_center(bbox.x + bbox.width / 2, bbox.y + bbox.height / 2);
-  const cv::Point desired_center(
-    static_cast<int>(std::lround(desired_u_ratio_ * debug.cols)),
-    static_cast<int>(std::lround(desired_v_ratio_ * debug.rows)));
 
   cv::rectangle(debug, bbox, tracking_ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255), 2);
+  cv::drawMarker(debug, target_center, cv::Scalar(0, 255, 255), cv::MARKER_CROSS, 18, 2);
   cv::circle(debug, target_center, 4, cv::Scalar(0, 255, 255), -1);
-  cv::drawMarker(debug, desired_center, cv::Scalar(255, 0, 0), cv::MARKER_CROSS, 18, 2);
-  cv::line(debug, desired_center, target_center, cv::Scalar(255, 255, 0), 1);
 
   std::ostringstream overlay;
   overlay << stateToString()
@@ -797,7 +886,7 @@ void CsrtIbvsNode::publishDebugImage(
   if (ibvs.depth_m) {
     depth_text << std::fixed << std::setprecision(3) << *ibvs.depth_m << "m";
   } else {
-    depth_text << "area fallback";
+    depth_text << (use_area_fallback_ ? "area fallback" : "missing in bbox");
   }
   if (ibvs.depth_too_close) {
     depth_text << " STOP";

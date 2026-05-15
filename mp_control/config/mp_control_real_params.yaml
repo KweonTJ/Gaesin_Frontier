@@ -5,7 +5,7 @@ mp_control_node:
     eef_bbox_topic: /target/eef_tracked_bbox
     eef_init_bbox_topic: /target/eef_init_bbox
     depth_topic: /camera/depth/image_raw
-    camera_info_topic: /camera/depth/camera_info
+    camera_info_topic: /camera/color/camera_info
     eef_camera_info_topic: /eef_camera/camera_info
 
     twist_topic: /servo_node/delta_twist_cmds
@@ -25,12 +25,14 @@ mp_control_node:
 
     auto_start: false
     auto_start_on_bbox: true
-    use_fallback_bbox_for_control: true
+    # /target/init_bbox is only for initializing CSRT from YOLO.
+    # Arm/depth control must follow the CSRT-tracked bbox, not repeated YOLO init boxes.
+    use_fallback_bbox_for_control: false
     start_servo_on_start: true
     open_gripper_on_start: true
     close_gripper_on_arrival: true
     use_eef_refinement: true
-    wait_for_base_approach: false
+    wait_for_base_approach: true
     auto_init_eef_tracker_from_object: true
 
     command_rate_hz: 20.0
@@ -43,7 +45,7 @@ mp_control_node:
     depth_roi_radius_px: 5
     depth_unit_scale: 0.001
     min_valid_depth_m: 0.12
-    max_valid_depth_m: 1.2
+    max_valid_depth_m: 1.0
 
     # Offset is applied in target_frame after the camera point is transformed.
     # Tune these slowly if the gripper consistently stops beside/above/in front of the object.
@@ -58,8 +60,8 @@ mp_control_node:
     eef_camera_fallback_fx: 554.0
     eef_camera_fallback_fy: 554.0
     eef_refinement_switch_distance_m: 0.12
-    arm_start_max_error_m: 0.40
-    arm_start_max_object_x_m: 0.60
+    arm_start_max_error_m: 0.34
+    arm_start_max_object_x_m: 0.34
     object_height_m: 0.10
     eef_init_bbox_min_size_px: 32.0
     eef_init_bbox_max_size_px: 180.0

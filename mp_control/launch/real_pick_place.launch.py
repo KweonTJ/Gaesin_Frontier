@@ -40,7 +40,10 @@ def generate_launch_description():
     start_auto_init_bbox = LaunchConfiguration("start_auto_init_bbox")
     auto_init_bbox_start_delay = LaunchConfiguration("auto_init_bbox_start_delay")
     auto_init_bbox_image_topic = LaunchConfiguration("auto_init_bbox_image_topic")
+    auto_init_alternate_image_topics = LaunchConfiguration("auto_init_alternate_image_topics")
     auto_init_bbox_topic = LaunchConfiguration("auto_init_bbox_topic")
+    auto_init_tracked_bbox_topic = LaunchConfiguration("auto_init_tracked_bbox_topic")
+    auto_init_publish_tracked_bbox = LaunchConfiguration("auto_init_publish_tracked_bbox")
     auto_init_bbox_status_topic = LaunchConfiguration("auto_init_bbox_status_topic")
     auto_init_color_mode = LaunchConfiguration("auto_init_color_mode")
     auto_init_min_mask_pixels = LaunchConfiguration("auto_init_min_mask_pixels")
@@ -90,6 +93,8 @@ def generate_launch_description():
     eef_camera_frame_id = LaunchConfiguration("eef_camera_frame_id")
     eef_camera_pixel_format = LaunchConfiguration("eef_camera_pixel_format")
     eef_camera_output_encoding = LaunchConfiguration("eef_camera_output_encoding")
+    eef_camera_image_width = LaunchConfiguration("eef_camera_image_width")
+    eef_camera_image_height = LaunchConfiguration("eef_camera_image_height")
     start_monitor_uploader = LaunchConfiguration("start_monitor_uploader")
     monitor_server = LaunchConfiguration("monitor_server")
     monitor_token = LaunchConfiguration("monitor_token")
@@ -184,7 +189,10 @@ def generate_launch_description():
         output="screen",
         parameters=[{
             "image_topic": auto_init_bbox_image_topic,
+            "alternate_image_topics": auto_init_alternate_image_topics,
             "bbox_topic": auto_init_bbox_topic,
+            "tracked_bbox_topic": auto_init_tracked_bbox_topic,
+            "publish_tracked_bbox": ParameterValue(auto_init_publish_tracked_bbox, value_type=bool),
             "status_topic": auto_init_bbox_status_topic,
             "color_mode": auto_init_color_mode,
             "min_mask_pixels": ParameterValue(auto_init_min_mask_pixels, value_type=int),
@@ -220,10 +228,18 @@ def generate_launch_description():
             "yolo_imgsz": ParameterValue(auto_init_yolo_imgsz, value_type=int),
             "yolo_class_name": auto_init_yolo_class_name,
             "yolo_max_detections": ParameterValue(auto_init_yolo_max_detections, value_type=int),
+            "yolo_lock_target": True,
+            "yolo_min_accept_confidence": 0.30,
+            "yolo_locked_min_accept_confidence": 0.35,
+            "yolo_max_center_jump_ratio": 0.08,
+            "yolo_anchor_max_center_jump_ratio": 0.18,
+            "yolo_min_reselect_iou": 0.10,
+            "yolo_min_area_ratio_change": 0.50,
+            "yolo_max_area_ratio_change": 1.80,
             "continuous_publish": True,
-            "continuous_publish_period_s": 0.5,
-            "reuse_last_bbox_on_loss": True,
-            "lock_first_bbox": True,
+            "continuous_publish_period_s": 0.35,
+            "reuse_last_bbox_on_loss": False,
+            "lock_first_bbox": False,
         }],
         condition=IfCondition(start_auto_init_bbox),
     )
@@ -283,7 +299,7 @@ def generate_launch_description():
             "camera_frame_id": eef_camera_frame_id,
             "pixel_format": eef_camera_pixel_format,
             "output_encoding": eef_camera_output_encoding,
-            "image_size": [640, 480],
+            "image_size": [320, 240],
         }],
         condition=IfCondition(start_eef_camera_driver),
     )
@@ -317,7 +333,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "start_rviz",
             default_value="false",
-            description="Start RViz on the robot computer.",
+            description="Leader default keeps RViz off on the robot computer.",
         ),
         DeclareLaunchArgument(
             "start_camera",
@@ -429,7 +445,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "start_domain_bridge",
             default_value="true",
-            description="Start the optional leader-to-follower domain bridge.",
+            description="Leader default starts the leader-to-follower domain bridge.",
         ),
         DeclareLaunchArgument(
             "start_auto_init_bbox",
@@ -447,9 +463,24 @@ def generate_launch_description():
             description="Front Astra image topic used for automatic primary box detection.",
         ),
         DeclareLaunchArgument(
+            "auto_init_alternate_image_topics",
+            default_value="/camera/rgb/image_raw,/camera/image_raw,/camera/color/image",
+            description="Comma-separated fallback image topics for automatic primary box detection.",
+        ),
+        DeclareLaunchArgument(
             "auto_init_bbox_topic",
             default_value="/target/init_bbox",
             description="Initial bbox topic published by the auto detector.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_tracked_bbox_topic",
+            default_value="/target/tracked_bbox",
+            description="Tracked bbox topic for optional direct detector publishing.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_publish_tracked_bbox",
+            default_value="false",
+            description="Also publish detector bbox to tracked-bbox. Keep false when hybrid tracking is enabled.",
         ),
         DeclareLaunchArgument(
             "auto_init_bbox_status_topic",
@@ -478,8 +509,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_max_bbox_area_ratio",
-            default_value="0.08",
-            description="Maximum bbox area ratio allowed for automatic box detection.",
+            default_value="0.65",
+            description="Maximum bbox area ratio allowed for automatic YOLO box detection.",
         ),
         DeclareLaunchArgument(
             "auto_init_min_bbox_aspect_ratio",
@@ -493,17 +524,17 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_roi_min_x_ratio",
-            default_value="0.15",
+            default_value="0.0",
             description="Left boundary of the automatic detection ROI as an image-width ratio.",
         ),
         DeclareLaunchArgument(
             "auto_init_roi_max_x_ratio",
-            default_value="0.85",
+            default_value="1.0",
             description="Right boundary of the automatic detection ROI as an image-width ratio.",
         ),
         DeclareLaunchArgument(
             "auto_init_roi_min_y_ratio",
-            default_value="0.10",
+            default_value="0.0",
             description="Top boundary of the automatic detection ROI as an image-height ratio.",
         ),
         DeclareLaunchArgument(
@@ -607,8 +638,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_yolo_confidence",
-            default_value="0.35",
-            description="Minimum YOLO confidence for automatic box detection.",
+            default_value="0.05",
+            description="YOLO inference threshold; accepted boxes are still filtered by the lock/accept confidence gates.",
         ),
         DeclareLaunchArgument(
             "auto_init_yolo_imgsz",
@@ -696,6 +727,16 @@ def generate_launch_description():
             description="ROS image encoding published by the end-effector camera.",
         ),
         DeclareLaunchArgument(
+            "eef_camera_image_width",
+            default_value="320",
+            description="EEF USB camera image width.",
+        ),
+        DeclareLaunchArgument(
+            "eef_camera_image_height",
+            default_value="240",
+            description="EEF USB camera image height.",
+        ),
+        DeclareLaunchArgument(
             "start_monitor_uploader",
             default_value="true",
             description="Start the upload-only Raspberry Pi monitor uploader.",
@@ -715,11 +756,11 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("monitor_video_enabled", default_value="true"),
         DeclareLaunchArgument("monitor_status_period", default_value="0.2"),
-        DeclareLaunchArgument("monitor_video_period", default_value="0.25"),
-        DeclareLaunchArgument("monitor_jpeg_quality", default_value="65"),
-        DeclareLaunchArgument("monitor_image_width", default_value="640"),
-        DeclareLaunchArgument("monitor_image_height", default_value="480"),
-        DeclareLaunchArgument("monitor_http_timeout", default_value="1.0"),
+        DeclareLaunchArgument("monitor_video_period", default_value="0.5"),
+        DeclareLaunchArgument("monitor_jpeg_quality", default_value="50"),
+        DeclareLaunchArgument("monitor_image_width", default_value="424"),
+        DeclareLaunchArgument("monitor_image_height", default_value="318"),
+        DeclareLaunchArgument("monitor_http_timeout", default_value="3.0"),
         hardware_launch,
         TimerAction(
             period=control_start_delay,

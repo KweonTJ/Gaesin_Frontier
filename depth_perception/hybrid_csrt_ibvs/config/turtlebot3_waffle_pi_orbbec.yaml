@@ -1,10 +1,10 @@
 csrt_ibvs_node:
   ros__parameters:
-    # Use the depth stream for real-robot front tracking because the Astra color
-    # publisher can be advertised without delivering frames on this platform.
-    image_topic: /camera/depth/image_raw
+    # Track and publish debug images from the Astra color stream. Depth remains
+    # a separate input used only for distance/3D control.
+    image_topic: /camera/color/image_raw
     depth_topic: /camera/depth/image_raw
-    camera_info_topic: /camera/depth/camera_info
+    camera_info_topic: /camera/color/camera_info
 
     # A bbox message is Float32MultiArray: [x, y, width, height] in tracker image pixels.
     init_bbox_topic: /target/init_bbox
@@ -25,9 +25,18 @@ csrt_ibvs_node:
 
     # Hybrid tracking behavior.
     use_depth: true
+    # If bbox tracking is valid but Astra depth is missing inside that bbox,
+    # keep moving cautiously from bbox area instead of freezing in place.
     use_area_fallback: true
     stop_when_lost: true
     allow_reverse: false
+    # YOLO publishes init bboxes continuously, but an active CSRT track should not
+    # be reset by every detector update. Fresh init bboxes are accepted after loss.
+    reinitialize_while_tracking: false
+    reinit_min_iou: 0.10
+    reinit_max_center_jump_ratio: 0.35
+    enable_base_yaw: false
+    force_straight_approach: true
     loss_frame_limit: 8
     watchdog_timeout_s: 0.7
     min_bbox_size_px: 12
@@ -35,20 +44,22 @@ csrt_ibvs_node:
     # Desired target pose in image/depth space.
     desired_u_ratio: 0.5
     desired_v_ratio: 0.5
-    desired_depth_m: 0.45
+    desired_depth_m: 0.30
     desired_area_ratio: 0.06
 
-    # Conservative starting gains for TurtleBot3 Waffle Pi.
-    yaw_gain: 1.35
+    # Real pickup should approach the YOLO/CSRT bbox straight first.
+    yaw_gain: 0.0
     linear_gain: 0.65
     area_gain: 1.2
-    x_deadband_norm: 0.035
+    x_deadband_norm: 0.055
     y_deadband_norm: 0.035
     depth_deadband_m: 0.035
     area_deadband_ratio: 0.01
-    approach_yaw_gate_norm: 0.28
+    approach_yaw_gate_norm: 0.0
+    straight_approach_depth_m: 1.20
+    min_forward_approach_x: 0.045
     max_linear_x: 0.10
-    max_angular_z: 0.45
+    max_angular_z: 0.0
 
     # Optional OpenManipulator-X / MoveIt Servo tuning.
     arm_lateral_gain: 0.05
@@ -58,9 +69,12 @@ csrt_ibvs_node:
 
     # Orbbec/Astra-style depth images are usually 16UC1 in millimeters.
     depth_roi_radius_px: 6
+    depth_bbox_inner_scale: 0.70
+    depth_sample_percentile: 25.0
+    depth_min_valid_pixels: 5
     depth_unit_scale: 0.001
     min_valid_depth_m: 0.12
-    max_valid_depth_m: 3.0
+    max_valid_depth_m: 1.0
     emergency_stop_depth_m: 0.18
-    max_depth_stamp_age_s: 0.35
+    max_depth_stamp_age_s: 1.0
     status_period_s: 0.5

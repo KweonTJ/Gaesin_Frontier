@@ -26,7 +26,13 @@ class AutoInitBbox(Node):
         super().__init__("auto_init_bbox")
 
         self.image_topic = self.declare_parameter("image_topic", "/camera/color/image_raw").value
+        self.alternate_image_topics = str(
+            self.declare_parameter("alternate_image_topics", "").value)
         self.bbox_topic = self.declare_parameter("bbox_topic", "/target/init_bbox").value
+        self.tracked_bbox_topic = str(
+            self.declare_parameter("tracked_bbox_topic", "").value)
+        self.publish_tracked_bbox = bool(
+            self.declare_parameter("publish_tracked_bbox", False).value)
         self.status_topic = self.declare_parameter("status_topic", "/target/auto_init_bbox_status").value
         self.color_mode = self.declare_parameter("color_mode", "black").value
 
@@ -66,6 +72,22 @@ class AutoInitBbox(Node):
         self.yolo_imgsz = int(self.declare_parameter("yolo_imgsz", 640).value)
         self.yolo_class_name = str(self.declare_parameter("yolo_class_name", "box").value)
         self.yolo_max_detections = int(self.declare_parameter("yolo_max_detections", 5).value)
+        self.yolo_lock_target = bool(
+            self.declare_parameter("yolo_lock_target", True).value)
+        self.yolo_min_accept_confidence = float(
+            self.declare_parameter("yolo_min_accept_confidence", 0.30).value)
+        self.yolo_locked_min_accept_confidence = float(
+            self.declare_parameter("yolo_locked_min_accept_confidence", 0.35).value)
+        self.yolo_max_center_jump_ratio = float(
+            self.declare_parameter("yolo_max_center_jump_ratio", 0.08).value)
+        self.yolo_anchor_max_center_jump_ratio = float(
+            self.declare_parameter("yolo_anchor_max_center_jump_ratio", 0.18).value)
+        self.yolo_min_reselect_iou = float(
+            self.declare_parameter("yolo_min_reselect_iou", 0.10).value)
+        self.yolo_min_area_ratio_change = float(
+            self.declare_parameter("yolo_min_area_ratio_change", 0.50).value)
+        self.yolo_max_area_ratio_change = float(
+            self.declare_parameter("yolo_max_area_ratio_change", 1.80).value)
 
         self.publish_repeat = int(self.declare_parameter("publish_repeat", 5).value)
         self.repeat_period_s = float(self.declare_parameter("repeat_period_s", 0.12).value)
@@ -92,9 +114,18 @@ class AutoInitBbox(Node):
         latched_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
         self.bbox_pub = self.create_publisher(Float32MultiArray, self.bbox_topic, latched_qos)
+        self.tracked_bbox_pub = None
+        if self.publish_tracked_bbox and self.tracked_bbox_topic:
+            self.tracked_bbox_pub = self.create_publisher(
+                Float32MultiArray, self.tracked_bbox_topic, latched_qos)
         self.status_pub = self.create_publisher(String, self.status_topic, latched_qos)
-        self.image_sub = self.create_subscription(
-            Image, self.image_topic, self.on_image, qos_profile_sensor_data)
+        self.image_subs = []
+        for topic in self.image_topics():
+            self.image_subs.append(self.create_subscription(
+                Image,
+                topic,
+                lambda msg, source_topic=topic: self.on_image(msg, source_topic),
+                qos_profile_sensor_data))
         self.timeout_timer = self.create_timer(0.5, self.on_timeout)
         self.heartbeat_timer = self.create_timer(2.0, self.on_heartbeat)
 
@@ -105,11 +136,28 @@ class AutoInitBbox(Node):
         self.logged_first_image = False
         self.last_status = ""
         self.last_bbox = None
+        self.anchor_bbox = None
         self.yolo_model = None
         self.yolo_load_failed = False
 
         self.publish_status(
-            f"waiting for {self.color_mode} target on {self.image_topic}; publishing bbox to {self.bbox_topic}")
+            f"waiting for {self.color_mode} target on {self.image_topics()}; publishing bbox to {self.bbox_topic}")
+        if self.color_mode == "yolo":
+            self.load_yolo_model()
+
+    def image_topics(self):
+        topics = [str(self.image_topic)]
+        alternates = [
+            item.strip()
+            for item in self.alternate_image_topics.split(",")
+            if item.strip()
+        ]
+        topics.extend(alternates)
+        unique_topics = []
+        for topic in topics:
+            if topic and topic not in unique_topics:
+                unique_topics.append(topic)
+        return unique_topics
 
     def publish_status(self, text):
         self.last_status = text
@@ -133,7 +181,7 @@ class AutoInitBbox(Node):
             self.publish_status("timeout waiting for auto init bbox target")
             self.published = True
 
-    def on_image(self, msg):
+    def on_image(self, msg, source_topic=None):
         if self.published and not self.continuous_publish:
             return
 
@@ -145,7 +193,7 @@ class AutoInitBbox(Node):
         ):
             return
 
-        if self.lock_first_bbox and self.last_bbox is not None:
+        if self.lock_first_bbox and self.last_bbox is not None and self.color_mode != "yolo":
             if now - self.last_warn_time >= 1.0:
                 self.last_warn_time = now
                 self.publish_status(f"locked target bbox: {self.last_bbox}")
@@ -153,6 +201,11 @@ class AutoInitBbox(Node):
             self.last_publish_time = time.monotonic()
             self.published = True
             return
+
+        if not self.logged_first_image:
+            self.logged_first_image = True
+            self.publish_status(
+                f"receiving image: topic={source_topic or self.image_topic} encoding={msg.encoding} size={msg.width}x{msg.height}")
 
         bbox = None
         if self.color_mode == "box":
@@ -185,11 +238,6 @@ class AutoInitBbox(Node):
             image_width = image.shape[1]
             image_height = image.shape[0]
             mask = self.apply_roi(mask, image_width, image_height)
-
-        if not self.logged_first_image:
-            self.logged_first_image = True
-            self.publish_status(
-                f"receiving image: encoding={msg.encoding} size={msg.width}x{msg.height}")
 
         if bbox is None:
             bbox = self.mask_to_bbox(mask, image_width, image_height)
@@ -236,6 +284,8 @@ class AutoInitBbox(Node):
         msg.data = bbox
         for _ in range(max(1, self.publish_repeat)):
             self.bbox_pub.publish(msg)
+            if self.tracked_bbox_pub is not None:
+                self.tracked_bbox_pub.publish(msg)
             rclpy.spin_once(self, timeout_sec=0.01)
             time.sleep(max(0.0, self.repeat_period_s))
 
@@ -505,10 +555,12 @@ class AutoInitBbox(Node):
         if model is None:
             return None
 
-        image = self.image_to_rgb(msg)
-        if image is None:
+        rgb_image = self.image_to_rgb(msg)
+        if rgb_image is None:
             return None
-        image = np.clip(image, 0, 255).astype(np.uint8)
+        rgb_image = np.clip(rgb_image, 0, 255).astype(np.uint8)
+        # Ultralytics treats numpy image sources as OpenCV-style BGR.
+        image = rgb_image[:, :, ::-1]
 
         try:
             results = model.predict(
@@ -538,9 +590,20 @@ class AutoInitBbox(Node):
         image_diag = max(1.0, float(np.hypot(msg.width, msg.height)))
         best = None
         best_score = -1.0
+        candidates = []
         wanted_class = self.yolo_class_name.strip().lower()
+        rejected = {
+            "small": 0,
+            "class": 0,
+            "conf": 0,
+            "area": 0,
+            "aspect": 0,
+            "roi": 0,
+        }
+        seen = 0
 
         for box in boxes:
+            seen += 1
             xyxy = box.xyxy[0].detach().cpu().numpy().astype(float)
             x0, y0, x1, y1 = xyxy
             x0 = float(np.clip(x0, 0.0, msg.width - 1.0))
@@ -550,44 +613,142 @@ class AutoInitBbox(Node):
             width = x1 - x0
             height = y1 - y0
             if width < self.min_bbox_width_px or height < self.min_bbox_height_px:
+                rejected["small"] += 1
                 continue
 
             cls_id = int(box.cls[0].detach().cpu().item()) if box.cls is not None else -1
             cls_name = str(names.get(cls_id, cls_id)).lower()
             if wanted_class and cls_name != wanted_class:
+                rejected["class"] += 1
                 continue
 
             area_ratio = (width * height) / image_area
             if area_ratio > self.max_bbox_area_ratio:
+                rejected["area"] += 1
                 continue
             aspect_ratio = width / max(1.0, height)
             if aspect_ratio < self.min_bbox_aspect_ratio or aspect_ratio > self.max_bbox_aspect_ratio:
+                rejected["aspect"] += 1
                 continue
 
             center_x = x0 + 0.5 * width
             center_y = y0 + 0.5 * height
             if not self.point_inside_roi(center_x, center_y, msg.width, msg.height):
+                rejected["roi"] += 1
                 continue
 
             confidence = float(box.conf[0].detach().cpu().item()) if box.conf is not None else 0.0
+            min_accept_confidence = (
+                self.yolo_locked_min_accept_confidence
+                if self.yolo_lock_target and self.last_bbox is not None
+                else self.yolo_min_accept_confidence
+            )
+            if confidence < min_accept_confidence:
+                rejected["conf"] += 1
+                continue
+
             center_distance = np.hypot(
                 center_x - image_center_x,
                 center_y - image_center_y) / image_diag
             center_score = 1.0 - min(1.0, center_distance)
             score = confidence * (0.65 + 0.35 * center_score)
+            candidate = (x0, y0, width, height, int(width * height), confidence, cls_name, score)
+            candidates.append(candidate)
             if score > best_score:
                 best_score = score
-                best = (x0, y0, width, height, int(width * height), confidence, cls_name)
+                best = candidate
 
-        if best is None:
-            self.throttled_waiting_status("YOLO found no valid box in ROI")
+        if not candidates:
+            reject_text = " ".join(
+                f"{key}={value}" for key, value in rejected.items() if value)
+            if not reject_text:
+                reject_text = "none"
+            self.throttled_waiting_status(
+                f"YOLO found {seen} box(es), all rejected: {reject_text}; "
+                f"limits area<={self.max_bbox_area_ratio:.2f} "
+                f"aspect=[{self.min_bbox_aspect_ratio:.2f},{self.max_bbox_aspect_ratio:.2f}] "
+                f"roi=x[{self.roi_min_x_ratio:.2f},{self.roi_max_x_ratio:.2f}] "
+                f"y[{self.roi_min_y_ratio:.2f},{self.roi_max_y_ratio:.2f}]")
             return None
 
-        x, y, width, height, pixels, confidence, cls_name = best
+        if self.yolo_lock_target and self.last_bbox is not None:
+            locked_best = None
+            locked_score = -1.0e9
+            max_jump = max(0.01, self.yolo_max_center_jump_ratio)
+            anchor_max_jump = max(max_jump, self.yolo_anchor_max_center_jump_ratio)
+            min_iou = max(0.0, self.yolo_min_reselect_iou)
+            min_area_change = max(0.01, self.yolo_min_area_ratio_change)
+            max_area_change = max(min_area_change, self.yolo_max_area_ratio_change)
+            anchor_bbox = self.anchor_bbox if self.anchor_bbox is not None else self.last_bbox
+            for candidate in candidates:
+                candidate_bbox = candidate[:4]
+                iou = self.bbox_iou(self.last_bbox, candidate_bbox)
+                jump = self.bbox_center_jump_ratio(self.last_bbox, candidate_bbox, msg.width, msg.height)
+                anchor_jump = self.bbox_center_jump_ratio(anchor_bbox, candidate_bbox, msg.width, msg.height)
+                area_change = self.bbox_area_ratio(candidate_bbox, self.last_bbox)
+                if anchor_jump > anchor_max_jump:
+                    continue
+                if area_change < min_area_change or area_change > max_area_change:
+                    continue
+                if iou < min_iou and jump > max_jump:
+                    continue
+                score = candidate[7] + (0.70 * iou) - (0.35 * jump)
+                if score > locked_score:
+                    locked_score = score
+                    locked_best = candidate
+
+            if locked_best is None:
+                self.throttled_waiting_status(
+                    "YOLO target locked; no same-object box near last bbox")
+                return None
+            best = locked_best
+
+        x, y, width, height, pixels, confidence, cls_name, _ = best
         self.publish_status(
             "YOLO box: class={} conf={:.2f} bbox=[{:.0f},{:.0f},{:.1f},{:.1f}]".format(
                 cls_name, confidence, x, y, width, height))
+        if self.anchor_bbox is None:
+            self.anchor_bbox = [float(x), float(y), float(width), float(height)]
         return int(round(x)), int(round(y)), float(width), float(height), pixels
+
+    @staticmethod
+    def bbox_area_ratio(a, b):
+        aw = max(0.0, float(a[2]))
+        ah = max(0.0, float(a[3]))
+        bw = max(0.0, float(b[2]))
+        bh = max(0.0, float(b[3]))
+        reference_area = max(1.0, bw * bh)
+        return (aw * ah) / reference_area
+
+    @staticmethod
+    def bbox_iou(a, b):
+        ax0, ay0, aw, ah = [float(v) for v in a[:4]]
+        bx0, by0, bw, bh = [float(v) for v in b[:4]]
+        ax1 = ax0 + max(0.0, aw)
+        ay1 = ay0 + max(0.0, ah)
+        bx1 = bx0 + max(0.0, bw)
+        by1 = by0 + max(0.0, bh)
+        ix0 = max(ax0, bx0)
+        iy0 = max(ay0, by0)
+        ix1 = min(ax1, bx1)
+        iy1 = min(ay1, by1)
+        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+        union = max(0.0, aw) * max(0.0, ah) + max(0.0, bw) * max(0.0, bh) - inter
+        if union <= 0.0:
+            return 0.0
+        return inter / union
+
+    @staticmethod
+    def bbox_center_jump_ratio(a, b, image_width, image_height):
+        ax, ay, aw, ah = [float(v) for v in a[:4]]
+        bx, by, bw, bh = [float(v) for v in b[:4]]
+        acx = ax + 0.5 * aw
+        acy = ay + 0.5 * ah
+        bcx = bx + 0.5 * bw
+        bcy = by + 0.5 * bh
+        distance = float(np.hypot(acx - bcx, acy - bcy))
+        image_diag = max(1.0, float(np.hypot(image_width, image_height)))
+        return distance / image_diag
 
     def load_yolo_model(self):
         if self.yolo_model is not None:
