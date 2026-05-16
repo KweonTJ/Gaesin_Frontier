@@ -97,6 +97,7 @@ CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
 
   last_track_stamp_ = now();
   last_status_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+  last_detector_bbox_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
 
   watchdog_timer_ = create_wall_timer(
     std::chrono::milliseconds(100), [this]() { watchdog(); });
@@ -132,6 +133,9 @@ void CsrtIbvsNode::readParameters()
   stop_when_lost_ = declare_parameter<bool>("stop_when_lost", true);
   allow_reverse_ = declare_parameter<bool>("allow_reverse", true);
   reinitialize_while_tracking_ = declare_parameter<bool>("reinitialize_while_tracking", false);
+  accept_detector_bbox_while_tracking_ = declare_parameter<bool>("accept_detector_bbox_while_tracking", true);
+  lock_tracked_bbox_size_ = declare_parameter<bool>("lock_tracked_bbox_size", true);
+  detector_bbox_override_timeout_s_ = declare_parameter<double>("detector_bbox_override_timeout_s", 0.75);
   force_straight_approach_ = declare_parameter<bool>("force_straight_approach", false);
   enable_base_yaw_ = declare_parameter<bool>("enable_base_yaw", false);
   reinit_min_iou_ = declare_parameter<double>("reinit_min_iou", 0.02);
@@ -182,6 +186,7 @@ void CsrtIbvsNode::readParameters()
   min_forward_approach_x_ = std::max(0.0, min_forward_approach_x_);
   reinit_min_iou_ = clampValue(reinit_min_iou_, 0.0, 1.0);
   reinit_max_center_jump_ratio_ = std::max(0.01, reinit_max_center_jump_ratio_);
+  detector_bbox_override_timeout_s_ = std::max(0.0, detector_bbox_override_timeout_s_);
   depth_bbox_inner_scale_ = clampValue(depth_bbox_inner_scale_, 0.1, 1.0);
   depth_sample_percentile_ = clampValue(depth_sample_percentile_, 0.0, 100.0);
   depth_min_valid_pixels_ = std::max(1, depth_min_valid_pixels_);
@@ -205,15 +210,12 @@ void CsrtIbvsNode::onInitBbox(const std_msgs::msg::Float32MultiArray::ConstShare
   }
 
   const cv::Rect new_bbox(x, y, w, h);
+  const auto receive_time = now();
+  std::string status_text;
 
   {
     std::lock_guard<std::mutex> lock(bbox_mutex_);
     if (state_ == TrackerState::TRACKING && hasTracker()) {
-      if (!reinitialize_while_tracking_) {
-        publishStatus("tracking active; ignoring new init bbox");
-        return;
-      }
-
       if (last_tracked_bbox_) {
         const double iou = rectIou(*last_tracked_bbox_, new_bbox);
         const double jump = centerJumpRatio(*last_tracked_bbox_, new_bbox);
@@ -222,19 +224,33 @@ void CsrtIbvsNode::onInitBbox(const std_msgs::msg::Float32MultiArray::ConstShare
           status << "tracking active; ignoring unrelated init bbox"
                  << " iou=" << std::fixed << std::setprecision(2) << iou
                  << " jump=" << std::fixed << std::setprecision(2) << jump;
-          publishStatus(status.str());
-          return;
+          status_text = status.str();
+        }
+      }
+
+      if (status_text.empty() && !reinitialize_while_tracking_) {
+        if (accept_detector_bbox_while_tracking_) {
+          detector_reference_bbox_ = new_bbox;
+          last_detector_bbox_stamp_ = receive_time;
+          status_text = "detector bbox accepted as primary bbox; CSRT remains backup";
+        } else {
+          status_text = "tracking active; ignoring new init bbox";
         }
       }
     }
 
-    pending_init_bbox_ = new_bbox;
+    if (status_text.empty()) {
+      pending_init_bbox_ = new_bbox;
+      detector_reference_bbox_ = new_bbox;
+      last_detector_bbox_stamp_ = receive_time;
+      status_text =
+        state_ == TrackerState::TRACKING ?
+        "bbox correction received; tracker will refresh on the next image" :
+        "bbox received; tracker will initialize on the next image";
+    }
   }
 
-  publishStatus(
-    state_ == TrackerState::TRACKING ?
-    "bbox correction received; tracker will refresh on the next image" :
-    "bbox received; tracker will initialize on the next image");
+  publishStatus(status_text);
 }
 
 void CsrtIbvsNode::onCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg)
@@ -346,12 +362,13 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   lost_count_ = 0;
   last_track_stamp_ = now();
   state_ = TrackerState::TRACKING;
+  const cv::Rect control_box = stabilizeTrackedBox(*clipped_box, frame.size(), now());
   {
     std::lock_guard<std::mutex> lock(bbox_mutex_);
-    last_tracked_bbox_ = *clipped_box;
+    last_tracked_bbox_ = control_box;
   }
 
-  const auto ibvs = computeIbvsCommand(*clipped_box, frame.size(), stamp);
+  const auto ibvs = computeIbvsCommand(control_box, frame.size(), stamp);
 
   if (enable_cmd_vel_ && cmd_vel_pub_) {
     cmd_vel_pub_->publish(ibvs.base_cmd);
@@ -365,20 +382,20 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   if (tracked_bbox_pub_) {
     std_msgs::msg::Float32MultiArray bbox_msg;
     bbox_msg.data = {
-      static_cast<float>(clipped_box->x),
-      static_cast<float>(clipped_box->y),
-      static_cast<float>(clipped_box->width),
-      static_cast<float>(clipped_box->height)};
+      static_cast<float>(control_box.x),
+      static_cast<float>(control_box.y),
+      static_cast<float>(control_box.width),
+      static_cast<float>(control_box.height)};
     tracked_bbox_pub_->publish(bbox_msg);
   }
 
   if (publish_debug_image_) {
-    publishDebugImage(msg, frame, *clipped_box, ibvs, true);
+    publishDebugImage(msg, frame, control_box, ibvs, true);
   }
 
   std::ostringstream status;
-  status << "tracking bbox=[" << clipped_box->x << "," << clipped_box->y << ","
-         << clipped_box->width << "," << clipped_box->height << "]"
+  status << "tracking bbox=[" << control_box.x << "," << control_box.y << ","
+         << control_box.width << "," << control_box.height << "]"
          << " ex=" << ibvs.x_error_norm
          << " ez=";
   if (ibvs.depth_m) {
@@ -521,6 +538,8 @@ bool CsrtIbvsNode::initializeTracker(const cv::Mat & frame, const cv::Rect & bbo
     {
       std::lock_guard<std::mutex> lock(bbox_mutex_);
       last_tracked_bbox_ = bbox;
+      detector_reference_bbox_ = bbox;
+      last_detector_bbox_stamp_ = now();
     }
     publishStatus(std::string(trackerBackendName()) + " initialized", true);
     return true;
@@ -607,6 +626,11 @@ void CsrtIbvsNode::resetTracker()
   tracker_initialized_ = false;
   tracker_uses_gray_ = false;
 #endif
+  std::lock_guard<std::mutex> lock(bbox_mutex_);
+  pending_init_bbox_.reset();
+  last_tracked_bbox_.reset();
+  detector_reference_bbox_.reset();
+  last_detector_bbox_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
 }
 
 const char * CsrtIbvsNode::trackerBackendName() const
@@ -632,6 +656,55 @@ std::optional<cv::Rect> CsrtIbvsNode::sanitizeBox(const cv::Rect & bbox, const c
   }
 
   return clipped;
+}
+
+cv::Rect CsrtIbvsNode::stabilizeTrackedBox(
+  const cv::Rect & tracker_bbox,
+  const cv::Size & image_size,
+  const rclcpp::Time & current_time) const
+{
+  if (!lock_tracked_bbox_size_) {
+    return tracker_bbox;
+  }
+
+  std::optional<cv::Rect> detector_reference;
+  rclcpp::Time detector_stamp(0, 0, get_clock()->get_clock_type());
+  {
+    std::lock_guard<std::mutex> lock(bbox_mutex_);
+    detector_reference = detector_reference_bbox_;
+    detector_stamp = last_detector_bbox_stamp_;
+  }
+
+  if (!detector_reference) {
+    return tracker_bbox;
+  }
+
+  if (
+    detector_bbox_override_timeout_s_ > 0.0 &&
+    detector_stamp.nanoseconds() != 0 &&
+    (current_time - detector_stamp).seconds() <= detector_bbox_override_timeout_s_)
+  {
+    const auto detector_box = sanitizeBox(*detector_reference, image_size);
+    if (detector_box) {
+      return *detector_box;
+    }
+  }
+
+  const int width = clampValue(detector_reference->width, min_bbox_size_px_, image_size.width);
+  const int height = clampValue(detector_reference->height, min_bbox_size_px_, image_size.height);
+  const double center_x =
+    static_cast<double>(tracker_bbox.x) + 0.5 * static_cast<double>(tracker_bbox.width);
+  const double center_y =
+    static_cast<double>(tracker_bbox.y) + 0.5 * static_cast<double>(tracker_bbox.height);
+
+  const cv::Rect detector_sized_box(
+    static_cast<int>(std::lround(center_x - 0.5 * static_cast<double>(width))),
+    static_cast<int>(std::lround(center_y - 0.5 * static_cast<double>(height))),
+    width,
+    height);
+
+  const auto clipped = sanitizeBox(detector_sized_box, image_size);
+  return clipped.value_or(tracker_bbox);
 }
 
 CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
@@ -668,8 +741,9 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
 
   double angular_z = 0.0;
   if (std::abs(result.x_error_norm) > x_deadband_norm_) {
-    // Camera x increases to the right. Positive ROS base yaw turns left, so the sign is negative.
-    angular_z = -yaw_gain_ * result.x_error_norm;
+    // Match the TurtleBot3 manipulation base command convention: positive
+    // image x error should rotate toward the target in the real robot frame.
+    angular_z = yaw_gain_ * result.x_error_norm;
   }
 
   double linear_x = 0.0;

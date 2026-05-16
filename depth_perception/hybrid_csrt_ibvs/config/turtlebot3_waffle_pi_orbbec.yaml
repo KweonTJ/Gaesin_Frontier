@@ -30,13 +30,16 @@ csrt_ibvs_node:
     use_area_fallback: true
     stop_when_lost: true
     allow_reverse: false
-    # YOLO publishes init bboxes continuously, but an active CSRT track should not
-    # be reset by every detector update. Fresh init bboxes are accepted after loss.
+    # YOLO publishes init bboxes continuously and owns the active bbox while it
+    # is fresh. CSRT remains a short dropout backup, not the source of bbox drift.
     reinitialize_while_tracking: false
+    accept_detector_bbox_while_tracking: true
+    lock_tracked_bbox_size: true
+    detector_bbox_override_timeout_s: 0.75
     reinit_min_iou: 0.10
     reinit_max_center_jump_ratio: 0.35
-    enable_base_yaw: false
-    force_straight_approach: true
+    enable_base_yaw: true
+    force_straight_approach: false
     loss_frame_limit: 8
     watchdog_timeout_s: 0.7
     min_bbox_size_px: 12
@@ -44,22 +47,22 @@ csrt_ibvs_node:
     # Desired target pose in image/depth space.
     desired_u_ratio: 0.5
     desired_v_ratio: 0.5
-    desired_depth_m: 0.30
-    desired_area_ratio: 0.06
+    desired_depth_m: 0.22
+    desired_area_ratio: 0.09
 
-    # Real pickup should approach the YOLO/CSRT bbox straight first.
-    yaw_gain: 0.0
+    # Real pickup recenters the YOLO/CSRT bbox before and during approach.
+    yaw_gain: 0.8
     linear_gain: 0.65
     area_gain: 1.2
     x_deadband_norm: 0.055
     y_deadband_norm: 0.035
-    depth_deadband_m: 0.035
-    area_deadband_ratio: 0.01
-    approach_yaw_gate_norm: 0.0
+    depth_deadband_m: 0.025
+    area_deadband_ratio: 0.006
+    approach_yaw_gate_norm: 0.25
     straight_approach_depth_m: 1.20
     min_forward_approach_x: 0.045
     max_linear_x: 0.10
-    max_angular_z: 0.0
+    max_angular_z: 0.25
 
     # Optional OpenManipulator-X / MoveIt Servo tuning.
     arm_lateral_gain: 0.05
