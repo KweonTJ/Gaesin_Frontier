@@ -109,6 +109,10 @@ public:
       create_publisher<std_msgs::msg::String>(cargo_current_id_topic_, current_id_qos);
     eef_init_bbox_pub_ =
       create_publisher<std_msgs::msg::Float32MultiArray>(eef_init_bbox_topic_, init_bbox_qos);
+    eef_auto_init_enable_pub_ =
+      create_publisher<std_msgs::msg::Bool>(eef_auto_init_enable_topic_, init_bbox_qos);
+    base_hold_pub_ =
+      create_publisher<std_msgs::msg::Bool>(base_hold_topic_, init_bbox_qos);
     gripper_client_ = rclcpp_action::create_client<GripperCommand>(this, gripper_action_name_);
     servo_start_client_ = create_client<Trigger>("/servo_node/start_servo");
 
@@ -183,6 +187,9 @@ private:
     depth_topic_ = declare_parameter<std::string>("depth_topic", "/camera/depth/image_raw");
     camera_info_topic_ = declare_parameter<std::string>("camera_info_topic", "/camera/color/camera_info");
     eef_camera_info_topic_ = declare_parameter<std::string>("eef_camera_info_topic", "/eef_camera/camera_info");
+    eef_auto_init_enable_topic_ =
+      declare_parameter<std::string>("eef_auto_init_enable_topic", "/target/eef_auto_init_enable");
+    base_hold_topic_ = declare_parameter<std::string>("base_hold_topic", "/target/base_hold");
     twist_topic_ = declare_parameter<std::string>("twist_topic", "/servo_node/delta_twist_cmds");
     start_topic_ = declare_parameter<std::string>("start_topic", "/mp_control/start");
     cancel_topic_ = declare_parameter<std::string>("cancel_topic", "/mp_control/cancel");
@@ -234,6 +241,10 @@ private:
     grasp_offset_y_ = declare_parameter<double>("grasp_offset_y", 0.0);
     grasp_offset_z_ = declare_parameter<double>("grasp_offset_z", 0.0);
     eef_refinement_switch_distance_m_ = declare_parameter<double>("eef_refinement_switch_distance_m", 0.12);
+    eef_refinement_start_depth_m_ =
+      declare_parameter<double>("eef_refinement_start_depth_m", min_valid_depth_m_);
+    eef_refinement_start_object_x_m_ =
+      declare_parameter<double>("eef_refinement_start_object_x_m", 0.50);
     arm_start_max_error_m_ = declare_parameter<double>("arm_start_max_error_m", 0.40);
     arm_start_max_object_x_m_ = declare_parameter<double>("arm_start_max_object_x_m", 0.60);
     object_height_m_ = declare_parameter<double>("object_height_m", 0.10);
@@ -243,6 +254,12 @@ private:
     eef_init_bbox_republish_period_s_ =
       declare_parameter<double>("eef_init_bbox_republish_period_s", 0.5);
     eef_final_depth_m_ = declare_parameter<double>("eef_final_depth_m", 0.08);
+    object_pregrasp_standoff_m_ = declare_parameter<double>("object_pregrasp_standoff_m", 0.08);
+    object_pregrasp_min_z_m_ = declare_parameter<double>("object_pregrasp_min_z_m", 0.50);
+    object_pregrasp_lower_standoff_m_ =
+      declare_parameter<double>("object_pregrasp_lower_standoff_m", 0.02);
+    object_pregrasp_min_lower_z_m_ =
+      declare_parameter<double>("object_pregrasp_min_lower_z_m", 0.12);
     eef_center_tolerance_px_ = declare_parameter<double>("eef_center_tolerance_px", 18.0);
     eef_depth_tolerance_m_ = declare_parameter<double>("eef_depth_tolerance_m", 0.018);
     eef_refine_lateral_gain_ = declare_parameter<double>("eef_refine_lateral_gain", 0.8);
@@ -284,6 +301,8 @@ private:
     close_after_stable_cycles_ = std::max(1, close_after_stable_cycles_);
     depth_roi_radius_px_ = std::max(0, depth_roi_radius_px_);
     eef_refinement_switch_distance_m_ = std::max(0.01, eef_refinement_switch_distance_m_);
+    eef_refinement_start_depth_m_ = std::max(min_valid_depth_m_, eef_refinement_start_depth_m_);
+    eef_refinement_start_object_x_m_ = std::max(0.01, eef_refinement_start_object_x_m_);
     arm_start_max_error_m_ = std::max(0.05, arm_start_max_error_m_);
     arm_start_max_object_x_m_ = std::max(0.05, arm_start_max_object_x_m_);
     object_height_m_ = std::max(0.01, object_height_m_);
@@ -292,6 +311,10 @@ private:
     eef_init_bbox_padding_scale_ = std::max(1.0, eef_init_bbox_padding_scale_);
     eef_init_bbox_republish_period_s_ = std::max(0.1, eef_init_bbox_republish_period_s_);
     eef_final_depth_m_ = std::max(0.0, eef_final_depth_m_);
+    object_pregrasp_standoff_m_ = std::max(0.0, object_pregrasp_standoff_m_);
+    object_pregrasp_min_z_m_ = std::max(0.0, object_pregrasp_min_z_m_);
+    object_pregrasp_lower_standoff_m_ = std::max(0.0, object_pregrasp_lower_standoff_m_);
+    object_pregrasp_min_lower_z_m_ = std::max(0.0, object_pregrasp_min_lower_z_m_);
     eef_center_tolerance_px_ = std::max(1.0, eef_center_tolerance_px_);
     eef_depth_tolerance_m_ = std::max(0.001, eef_depth_tolerance_m_);
     eef_refine_max_linear_speed_ = std::max(0.0, eef_refine_max_linear_speed_);
@@ -426,6 +449,9 @@ private:
       eef_refinement_requested_ = false;
       latest_eef_bbox_.reset();
     }
+    object_pregrasp_horizontal_done_ = false;
+    publishEefAutoInitEnable(false);
+    publishBaseHold(false);
     last_eef_init_bbox_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     stable_cycles_ = 0;
     stage_ = GraspStage::DEPTH_APPROACH;
@@ -450,6 +476,9 @@ private:
       eef_refinement_requested_ = false;
       latest_eef_bbox_.reset();
     }
+    object_pregrasp_horizontal_done_ = false;
+    publishEefAutoInitEnable(false);
+    publishBaseHold(false);
     stable_cycles_ = 0;
     stage_ = GraspStage::DEPTH_APPROACH;
     publishStop();
@@ -477,11 +506,15 @@ private:
     bool command_published = false;
     if (!maybe_object && use_depthless_triangulation_ &&
         isDepthUnavailableReason(object_block_reason)) {
+      publishBaseHold(true);
       maybe_object = estimateObjectPointByTriangulation(
         eef_tf, &object_block_reason, &command_published);
     }
 
     if (!maybe_object) {
+      if (use_eef_refinement_ && shouldHoldForEefRefinement()) {
+        publishBaseHold(true);
+      }
       if (!command_published) {
         publishStop();
       }
@@ -509,27 +542,39 @@ private:
     const double err_z = goal_z - eef_z;
     const double err_norm = vectorNorm(err_x, err_y, err_z);
 
+    const bool use_eef_now =
+      use_eef_refinement_ &&
+      (shouldHoldForEefRefinement() ||
+      shouldStartEefRefinementByDepth() ||
+      goal_x <= eef_refinement_start_object_x_m_ ||
+      err_norm <= eef_refinement_switch_distance_m_);
+    if (use_eef_now) {
+      publishBaseHold(true);
+      if (!prepareEefRefinement(object)) {
+        return;
+      }
+      bool extension_cmd_published = false;
+      if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
+        return;
+      }
+      stage_ = GraspStage::EEF_REFINE;
+      stable_cycles_ = 0;
+      publishStatus("base stopped, depth+EEF ready; arm extended toward object and switching to refinement", true);
+      updateEefRefinement(object);
+      return;
+    }
+
     const double forward_err = std::max(0.0, err_x);
     if (wait_for_base_approach_ &&
         (forward_err > arm_start_max_error_m_ || goal_x > arm_start_max_object_x_m_)) {
       stable_cycles_ = 0;
+      publishBaseHold(false);
       publishStop();
       std::ostringstream status;
       status << "waiting for base approach before arm motion: goal_x=" << goal_x
              << " forward_err=" << forward_err
              << " err_norm=" << err_norm;
       publishStatus(status.str());
-      return;
-    }
-
-    if (use_eef_refinement_ && err_norm <= eef_refinement_switch_distance_m_) {
-      if (!prepareEefRefinement(object)) {
-        return;
-      }
-      stage_ = GraspStage::EEF_REFINE;
-      stable_cycles_ = 0;
-      publishStatus("switching to end-effector camera refinement", true);
-      updateEefRefinement(object);
       return;
     }
 
@@ -566,6 +611,27 @@ private:
     publishStatus(status.str());
   }
 
+  bool shouldHoldForEefRefinement()
+  {
+    const auto stamp = now();
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (eef_refinement_requested_) {
+      return true;
+    }
+    return latest_eef_bbox_ &&
+      (stamp - latest_eef_bbox_->stamp).seconds() <= max_target_age_s_;
+  }
+
+  bool shouldStartEefRefinementByDepth()
+  {
+    const auto stamp = now();
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return latest_object_depth_m_ &&
+      latest_object_depth_stamp_.nanoseconds() != 0 &&
+      (stamp - latest_object_depth_stamp_).seconds() <= max_target_age_s_ &&
+      *latest_object_depth_m_ <= eef_refinement_start_depth_m_;
+  }
+
   bool prepareEefRefinement(const geometry_msgs::msg::PointStamped & object_in_target)
   {
     CameraInfo info;
@@ -586,6 +652,7 @@ private:
       }
       eef_bbox = latest_eef_bbox_;
     }
+    publishEefAutoInitEnable(true);
 
     if (eef_bbox && (now() - eef_bbox->stamp).seconds() <= max_target_age_s_) {
       return true;
@@ -791,7 +858,7 @@ private:
 
   bool isDepthUnavailableReason(const std::string & reason) const
   {
-    return reason == "valid depth inside bbox" ||
+    return reason.rfind("valid depth inside bbox", 0) == 0 ||
       reason.rfind("depth image on ", 0) == 0;
   }
 
@@ -804,6 +871,7 @@ private:
       std::lock_guard<std::mutex> lock(data_mutex_);
       eef_refinement_requested_ = true;
     }
+    publishEefAutoInitEnable(true);
 
     if (stage_ != GraspStage::EEF_REFINE &&
         !moveArmToTriangulationPose(eef_tf, command_published)) {
@@ -812,6 +880,70 @@ private:
     }
 
     return triangulateObjectPoint(block_reason);
+  }
+
+  bool moveArmToObjectPregraspPose(
+    const geometry_msgs::msg::TransformStamped & eef_tf,
+    const geometry_msgs::msg::PointStamped & object_in_target,
+    bool * command_published)
+  {
+    const double target_x = object_in_target.point.x - object_pregrasp_standoff_m_ + grasp_offset_x_;
+    const double target_y = object_in_target.point.y + grasp_offset_y_;
+
+    const double eef_x = eef_tf.transform.translation.x;
+    const double eef_y = eef_tf.transform.translation.y;
+    const double eef_z = eef_tf.transform.translation.z;
+    const double horizontal_err = vectorNorm(target_x - eef_x, target_y - eef_y, 0.0);
+    const double safe_target_z = std::max(eef_z, object_pregrasp_min_z_m_);
+    if (!object_pregrasp_horizontal_done_ &&
+        horizontal_err <= triangulation_extend_tolerance_m_ &&
+        std::abs(safe_target_z - eef_z) <= triangulation_extend_tolerance_m_) {
+      object_pregrasp_horizontal_done_ = true;
+    }
+
+    const double target_z = object_pregrasp_horizontal_done_ ?
+      std::max(
+        object_in_target.point.z + grasp_offset_z_ + object_pregrasp_lower_standoff_m_,
+        object_pregrasp_min_lower_z_m_) :
+      safe_target_z;
+    const double err_x = target_x - eef_x;
+    const double err_y = target_y - eef_y;
+    const double err_z = target_z - eef_z;
+    const double err_norm = vectorNorm(err_x, err_y, err_z);
+
+    if (err_norm <= triangulation_extend_tolerance_m_) {
+      return true;
+    }
+
+    stage_ = GraspStage::TRIANGULATION_EXTEND;
+    stable_cycles_ = 0;
+
+    geometry_msgs::msg::TwistStamped cmd;
+    cmd.header.stamp = now();
+    cmd.header.frame_id = target_frame_;
+    cmd.twist.linear.x = clampValue(
+      triangulation_extend_gain_ * err_x,
+      -triangulation_extend_max_speed_, triangulation_extend_max_speed_);
+    cmd.twist.linear.y = clampValue(
+      triangulation_extend_gain_ * err_y,
+      -triangulation_extend_max_speed_, triangulation_extend_max_speed_);
+    cmd.twist.linear.z = clampValue(
+      triangulation_extend_gain_ * err_z,
+      -triangulation_extend_max_speed_, triangulation_extend_max_speed_);
+    twist_pub_->publish(cmd);
+    if (command_published) {
+      *command_published = true;
+    }
+
+    std::ostringstream status;
+    status << (object_pregrasp_horizontal_done_ ?
+      "lowering arm toward depth object: target=(" :
+      "extending arm horizontally toward depth object: target=(")
+           << target_x << ", " << target_y << ", " << target_z
+           << ") err=(" << err_x << ", " << err_y << ", " << err_z
+           << ") norm=" << err_norm;
+    publishStatus(status.str());
+    return false;
   }
 
   bool moveArmToTriangulationPose(
@@ -1061,9 +1193,13 @@ private:
       depth_m = medianDepthAt(*depth, info, u, v);
     }
     if (!depth_m) {
-      setBlockReason(block_reason, "valid depth inside bbox");
+      std::ostringstream reason;
+      reason << "valid depth inside bbox in ["
+             << min_valid_depth_m_ << ", " << max_valid_depth_m_ << "] m";
+      setBlockReason(block_reason, reason.str());
       return std::nullopt;
     }
+    rememberObjectDepth(*depth_m);
     rememberMeasuredObjectWidth(bbox.width * (*depth_m) / info.fx);
 
     geometry_msgs::msg::PointStamped object_camera;
@@ -1241,6 +1377,16 @@ private:
     latest_object_width_m_ = width_m;
   }
 
+  void rememberObjectDepth(double depth_m)
+  {
+    if (!std::isfinite(depth_m)) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    latest_object_depth_m_ = depth_m;
+    latest_object_depth_stamp_ = now();
+  }
+
   double gripperPositionForGap(double gap_m) const
   {
     const double joint_position =
@@ -1355,6 +1501,26 @@ private:
     twist_pub_->publish(stop);
   }
 
+  void publishEefAutoInitEnable(bool enabled)
+  {
+    if (!eef_auto_init_enable_pub_) {
+      return;
+    }
+    std_msgs::msg::Bool msg;
+    msg.data = enabled;
+    eef_auto_init_enable_pub_->publish(msg);
+  }
+
+  void publishBaseHold(bool enabled)
+  {
+    if (!base_hold_pub_) {
+      return;
+    }
+    std_msgs::msg::Bool msg;
+    msg.data = enabled;
+    base_hold_pub_->publish(msg);
+  }
+
   void publishStatus(const std::string & text, bool force = false)
   {
     const auto stamp = now();
@@ -1425,6 +1591,8 @@ private:
   std::string depth_topic_;
   std::string camera_info_topic_;
   std::string eef_camera_info_topic_;
+  std::string eef_auto_init_enable_topic_;
+  std::string base_hold_topic_;
   std::string twist_topic_;
   std::string start_topic_;
   std::string cancel_topic_;
@@ -1463,6 +1631,8 @@ private:
   double grasp_offset_y_{0.0};
   double grasp_offset_z_{0.0};
   double eef_refinement_switch_distance_m_{0.12};
+  double eef_refinement_start_depth_m_{0.47};
+  double eef_refinement_start_object_x_m_{0.50};
   double arm_start_max_error_m_{0.40};
   double arm_start_max_object_x_m_{0.60};
   double object_height_m_{0.10};
@@ -1471,6 +1641,10 @@ private:
   double eef_init_bbox_padding_scale_{1.6};
   double eef_init_bbox_republish_period_s_{0.5};
   double eef_final_depth_m_{0.08};
+  double object_pregrasp_standoff_m_{0.08};
+  double object_pregrasp_min_z_m_{0.50};
+  double object_pregrasp_lower_standoff_m_{0.02};
+  double object_pregrasp_min_lower_z_m_{0.12};
   double eef_center_tolerance_px_{18.0};
   double eef_depth_tolerance_m_{0.018};
   double eef_refine_lateral_gain_{0.8};
@@ -1517,6 +1691,8 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_event_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_current_id_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr eef_init_bbox_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr eef_auto_init_enable_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr base_hold_pub_;
   rclcpp_action::Client<GripperCommand>::SharedPtr gripper_client_;
   rclcpp::Client<Trigger>::SharedPtr servo_start_client_;
   rclcpp::TimerBase::SharedPtr timer_;
@@ -1530,6 +1706,8 @@ private:
   std::optional<CameraInfo> latest_camera_info_;
   std::optional<CameraInfo> latest_eef_camera_info_;
   std::optional<double> latest_object_width_m_;
+  std::optional<double> latest_object_depth_m_;
+  rclcpp::Time latest_object_depth_stamp_;
   sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
 
   bool active_{false};
@@ -1537,6 +1715,7 @@ private:
   bool open_sent_{false};
   bool close_sent_{false};
   bool eef_refinement_requested_{false};
+  bool object_pregrasp_horizontal_done_{false};
   GraspStage stage_{GraspStage::DEPTH_APPROACH};
   int stable_cycles_{0};
   rclcpp::Time last_status_stamp_;

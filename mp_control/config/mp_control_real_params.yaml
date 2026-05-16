@@ -7,6 +7,8 @@ mp_control_node:
     depth_topic: /camera/depth/image_raw
     camera_info_topic: /camera/color/camera_info
     eef_camera_info_topic: /eef_camera/camera_info
+    eef_auto_init_enable_topic: /target/eef_auto_init_enable
+    base_hold_topic: /target/base_hold
 
     twist_topic: /servo_node/delta_twist_cmds
     gripper_action_name: /gripper_controller/gripper_cmd
@@ -45,7 +47,7 @@ mp_control_node:
 
     depth_roi_radius_px: 5
     depth_unit_scale: 0.001
-    min_valid_depth_m: 0.12
+    min_valid_depth_m: 0.47
     max_valid_depth_m: 1.0
 
     # Offset is applied in target_frame after the camera point is transformed.
@@ -61,14 +63,23 @@ mp_control_node:
     eef_camera_fallback_fx: 554.0
     eef_camera_fallback_fy: 554.0
     eef_refinement_switch_distance_m: 0.12
-    arm_start_max_error_m: 0.34
-    arm_start_max_object_x_m: 0.34
+    eef_refinement_start_depth_m: 0.47
+    # Front depth reaches its near reliable limit at 0.47 m. In base_link this
+    # appears around 0.53-0.55 m because the front camera is mounted ahead of
+    # the arm base, so use the transformed object-x threshold below.
+    eef_refinement_start_object_x_m: 0.55
+    arm_start_max_error_m: 0.50
+    arm_start_max_object_x_m: 0.55
     object_height_m: 0.10
     eef_init_bbox_min_size_px: 32.0
     eef_init_bbox_max_size_px: 180.0
     eef_init_bbox_padding_scale: 1.6
     eef_init_bbox_republish_period_s: 0.5
     eef_final_depth_m: 0.08
+    object_pregrasp_standoff_m: 0.08
+    object_pregrasp_min_z_m: 0.50
+    object_pregrasp_lower_standoff_m: 0.02
+    object_pregrasp_min_lower_z_m: 0.12
     eef_center_tolerance_px: 18.0
     eef_depth_tolerance_m: 0.018
     eef_refine_lateral_gain: 0.8
@@ -76,7 +87,7 @@ mp_control_node:
     eef_refine_max_linear_speed: 0.012
     triangulation_extend_x_m: 0.25
     triangulation_extend_y_m: 0.0
-    triangulation_extend_z_m: 0.12
+    triangulation_extend_z_m: 0.50
     triangulation_extend_tolerance_m: 0.025
     triangulation_extend_gain: 0.7
     triangulation_extend_max_speed: 0.015
