@@ -227,6 +227,8 @@ private:
       declare_parameter<bool>("auto_init_eef_tracker_from_object", true);
     use_depthless_triangulation_ =
       declare_parameter<bool>("use_depthless_triangulation", false);
+    use_color_triangulation_after_min_depth_ =
+      declare_parameter<bool>("use_color_triangulation_after_min_depth", false);
     command_rate_hz_ = declare_parameter<double>("command_rate_hz", 20.0);
     max_target_age_s_ = declare_parameter<double>("max_target_age_s", 0.6);
     linear_gain_ = declare_parameter<double>("linear_gain", 0.9);
@@ -276,6 +278,10 @@ private:
     triangulation_min_range_m_ = declare_parameter<double>("triangulation_min_range_m", 0.06);
     triangulation_max_range_m_ = declare_parameter<double>("triangulation_max_range_m", 1.0);
     triangulation_max_ray_gap_m_ = declare_parameter<double>("triangulation_max_ray_gap_m", 0.08);
+    color_triangulation_base_stop_object_x_m_ =
+      declare_parameter<double>("color_triangulation_base_stop_object_x_m", 0.30);
+    color_triangulation_min_object_x_m_ =
+      declare_parameter<double>("color_triangulation_min_object_x_m", 0.05);
     gripper_open_position_ = declare_parameter<double>("gripper_open_position", 0.025);
     gripper_close_position_ = declare_parameter<double>("gripper_close_position", -0.015);
     gripper_max_effort_ = declare_parameter<double>("gripper_max_effort", -1.0);
@@ -324,6 +330,10 @@ private:
     triangulation_min_range_m_ = std::max(0.01, triangulation_min_range_m_);
     triangulation_max_range_m_ = std::max(triangulation_min_range_m_, triangulation_max_range_m_);
     triangulation_max_ray_gap_m_ = std::max(0.005, triangulation_max_ray_gap_m_);
+    color_triangulation_base_stop_object_x_m_ =
+      std::max(0.01, color_triangulation_base_stop_object_x_m_);
+    color_triangulation_min_object_x_m_ =
+      clampValue(color_triangulation_min_object_x_m_, 0.0, color_triangulation_base_stop_object_x_m_);
     cargo_sequence_next_ = std::max(1, cargo_sequence_next_);
     if (gripper_min_position_ > gripper_max_position_) {
       std::swap(gripper_min_position_, gripper_max_position_);
@@ -450,6 +460,9 @@ private:
       latest_eef_bbox_.reset();
     }
     object_pregrasp_horizontal_done_ = false;
+    min_depth_reached_ = false;
+    latest_depth_object_in_target_.reset();
+    latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     publishEefAutoInitEnable(false);
     publishBaseHold(false);
     last_eef_init_bbox_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -477,6 +490,9 @@ private:
       latest_eef_bbox_.reset();
     }
     object_pregrasp_horizontal_done_ = false;
+    min_depth_reached_ = false;
+    latest_depth_object_in_target_.reset();
+    latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     publishEefAutoInitEnable(false);
     publishBaseHold(false);
     stable_cycles_ = 0;
@@ -504,7 +520,58 @@ private:
     std::string object_block_reason;
     auto maybe_object = estimateObjectPoint(&object_block_reason);
     bool command_published = false;
+    if (useColorTriangulationAfterMinDepth()) {
+      std::string color_reason;
+      auto depth_reference = maybe_object ? maybe_object : latestDepthObjectInTarget();
+      if (depth_reference) {
+        prepareEefColorTriangulation(*depth_reference, &color_reason);
+      } else {
+        publishEefAutoInitEnable(true);
+        color_reason = "latched depth object for color triangulation";
+      }
+
+      auto maybe_color_object = triangulateObjectPoint(&color_reason, false);
+      if (maybe_color_object &&
+          maybe_color_object->point.x < color_triangulation_min_object_x_m_) {
+        std::ostringstream reason;
+        reason << "color triangulation object_x=" << maybe_color_object->point.x
+               << " below " << color_triangulation_min_object_x_m_;
+        color_reason = reason.str();
+        maybe_color_object.reset();
+      }
+
+      if (!maybe_color_object) {
+        stable_cycles_ = 0;
+        publishBaseHold(false);
+        publishStop();
+        std::ostringstream status;
+        status << "after depth limit; waiting for color triangulation: "
+               << color_reason
+               << "; base continuing toward object_x="
+               << color_triangulation_base_stop_object_x_m_;
+        publishStatus(status.str());
+        return;
+      }
+
+      const double color_goal_x = maybe_color_object->point.x + grasp_offset_x_;
+      if (color_goal_x > color_triangulation_base_stop_object_x_m_) {
+        stable_cycles_ = 0;
+        publishBaseHold(false);
+        publishStop();
+        std::ostringstream status;
+        status << "color triangulation approach: object_x=" << color_goal_x
+               << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
+               << "; depth ignored after " << eef_refinement_start_depth_m_ << "m";
+        publishStatus(status.str());
+        return;
+      }
+
+      maybe_object = maybe_color_object;
+      object_block_reason.clear();
+    }
+
     if (!maybe_object && use_depthless_triangulation_ &&
+        !use_color_triangulation_after_min_depth_ &&
         isDepthUnavailableReason(object_block_reason)) {
       publishBaseHold(true);
       maybe_object = estimateObjectPointByTriangulation(
@@ -512,7 +579,9 @@ private:
     }
 
     if (!maybe_object) {
-      if (use_eef_refinement_ && shouldHoldForEefRefinement()) {
+      if (use_eef_refinement_ &&
+          (!use_color_triangulation_after_min_depth_ || useColorTriangulationAfterMinDepth()) &&
+          shouldHoldForEefRefinement()) {
         publishBaseHold(true);
       }
       if (!command_published) {
@@ -542,12 +611,21 @@ private:
     const double err_z = goal_z - eef_z;
     const double err_norm = vectorNorm(err_x, err_y, err_z);
 
+    const bool object_x_ready_for_eef = use_color_triangulation_after_min_depth_ ?
+      goal_x <= color_triangulation_base_stop_object_x_m_ :
+      goal_x <= eef_refinement_start_object_x_m_;
+    const bool depth_ready_for_eef = use_color_triangulation_after_min_depth_ ?
+      false :
+      shouldStartEefRefinementByDepth();
+    const bool eef_candidate =
+      shouldHoldForEefRefinement() ||
+      depth_ready_for_eef ||
+      object_x_ready_for_eef ||
+      err_norm <= eef_refinement_switch_distance_m_;
     const bool use_eef_now =
       use_eef_refinement_ &&
-      (shouldHoldForEefRefinement() ||
-      shouldStartEefRefinementByDepth() ||
-      goal_x <= eef_refinement_start_object_x_m_ ||
-      err_norm <= eef_refinement_switch_distance_m_);
+      (!use_color_triangulation_after_min_depth_ || object_x_ready_for_eef) &&
+      eef_candidate;
     if (use_eef_now) {
       publishBaseHold(true);
       if (!prepareEefRefinement(object)) {
@@ -611,6 +689,63 @@ private:
     publishStatus(status.str());
   }
 
+  bool useColorTriangulationAfterMinDepth()
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return use_color_triangulation_after_min_depth_ && min_depth_reached_;
+  }
+
+  std::optional<geometry_msgs::msg::PointStamped> latestDepthObjectInTarget()
+  {
+    const auto stamp = now();
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!latest_depth_object_in_target_ ||
+        latest_depth_object_stamp_.nanoseconds() == 0 ||
+        (stamp - latest_depth_object_stamp_).seconds() > max_target_age_s_) {
+      return std::nullopt;
+    }
+    return latest_depth_object_in_target_;
+  }
+
+  bool prepareEefColorTriangulation(
+    const geometry_msgs::msg::PointStamped & object_in_target,
+    std::string * block_reason)
+  {
+    CameraInfo info;
+    std::optional<Bbox> eef_bbox;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (latest_eef_camera_info_) {
+        info = *latest_eef_camera_info_;
+      } else {
+        auto fallback_info = fallbackEefCameraInfo();
+        if (!fallback_info) {
+          setBlockReason(block_reason, "end-effector camera info");
+          return false;
+        }
+        info = *fallback_info;
+      }
+      eef_bbox = latest_eef_bbox_;
+    }
+
+    publishEefAutoInitEnable(true);
+
+    const auto stamp = now();
+    if (eef_bbox && (stamp - eef_bbox->stamp).seconds() <= max_target_age_s_) {
+      return true;
+    }
+
+    if (last_eef_init_bbox_stamp_.nanoseconds() == 0 ||
+        (stamp - last_eef_init_bbox_stamp_).seconds() >= eef_init_bbox_republish_period_s_) {
+      if (publishProjectedEefInitBbox(object_in_target, info)) {
+        last_eef_init_bbox_stamp_ = stamp;
+      }
+    }
+
+    setBlockReason(block_reason, "fresh end-effector bbox for color triangulation");
+    return false;
+  }
+
   bool shouldHoldForEefRefinement()
   {
     const auto stamp = now();
@@ -626,6 +761,9 @@ private:
   {
     const auto stamp = now();
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
+      return false;
+    }
     return latest_object_depth_m_ &&
       latest_object_depth_stamp_.nanoseconds() != 0 &&
       (stamp - latest_object_depth_stamp_).seconds() <= max_target_age_s_ &&
@@ -994,7 +1132,8 @@ private:
   }
 
   std::optional<geometry_msgs::msg::PointStamped> triangulateObjectPoint(
-    std::string * block_reason)
+    std::string * block_reason,
+    bool publish_triangulation_status = true)
   {
     Bbox front_bbox;
     Bbox eef_bbox;
@@ -1104,11 +1243,13 @@ private:
     point.point.y = object.y();
     point.point.z = object.z();
 
-    std::ostringstream status;
-    status << "stereo triangulation object=(" << point.point.x << ", "
-           << point.point.y << ", " << point.point.z
-           << ") ray_gap=" << ray_gap;
-    publishStatus(status.str());
+    if (publish_triangulation_status) {
+      std::ostringstream status;
+      status << "stereo triangulation object=(" << point.point.x << ", "
+             << point.point.y << ", " << point.point.z
+             << ") ray_gap=" << ray_gap;
+      publishStatus(status.str());
+    }
     return point;
   }
 
@@ -1176,6 +1317,10 @@ private:
         setBlockReason(block_reason, "depth image on " + depth_topic_);
         return std::nullopt;
       }
+      if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
+        setBlockReason(block_reason, "color triangulation after minimum depth");
+        return std::nullopt;
+      }
       bbox = *latest_bbox_;
       info = *latest_camera_info_;
       depth = latest_depth_;
@@ -1210,7 +1355,9 @@ private:
     object_camera.point.y = (v - info.cy) * (*depth_m) / info.fy;
 
     try {
-      return tf_buffer_.transform(object_camera, target_frame_);
+      auto object_in_target = tf_buffer_.transform(object_camera, target_frame_);
+      rememberDepthObjectPoint(object_in_target);
+      return object_in_target;
     } catch (const tf2::TransformException & ex) {
       setBlockReason(block_reason, "TF from " + object_camera.header.frame_id + " to " + target_frame_);
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "object TF transform failed: %s", ex.what());
@@ -1385,6 +1532,17 @@ private:
     std::lock_guard<std::mutex> lock(data_mutex_);
     latest_object_depth_m_ = depth_m;
     latest_object_depth_stamp_ = now();
+    if (use_color_triangulation_after_min_depth_ &&
+        depth_m <= eef_refinement_start_depth_m_) {
+      min_depth_reached_ = true;
+    }
+  }
+
+  void rememberDepthObjectPoint(const geometry_msgs::msg::PointStamped & object_in_target)
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    latest_depth_object_in_target_ = object_in_target;
+    latest_depth_object_stamp_ = now();
   }
 
   double gripperPositionForGap(double gap_m) const
@@ -1617,6 +1775,7 @@ private:
   bool auto_init_eef_tracker_from_object_{true};
   bool allow_eef_camera_info_fallback_{true};
   bool use_depthless_triangulation_{false};
+  bool use_color_triangulation_after_min_depth_{false};
   double command_rate_hz_{20.0};
   double max_target_age_s_{0.6};
   double linear_gain_{0.9};
@@ -1659,6 +1818,8 @@ private:
   double triangulation_min_range_m_{0.06};
   double triangulation_max_range_m_{1.0};
   double triangulation_max_ray_gap_m_{0.08};
+  double color_triangulation_base_stop_object_x_m_{0.30};
+  double color_triangulation_min_object_x_m_{0.05};
   int eef_camera_fallback_width_px_{640};
   int eef_camera_fallback_height_px_{480};
   double eef_camera_fallback_fx_{554.0};
@@ -1708,6 +1869,8 @@ private:
   std::optional<double> latest_object_width_m_;
   std::optional<double> latest_object_depth_m_;
   rclcpp::Time latest_object_depth_stamp_;
+  std::optional<geometry_msgs::msg::PointStamped> latest_depth_object_in_target_;
+  rclcpp::Time latest_depth_object_stamp_;
   sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
 
   bool active_{false};
@@ -1716,6 +1879,7 @@ private:
   bool close_sent_{false};
   bool eef_refinement_requested_{false};
   bool object_pregrasp_horizontal_done_{false};
+  bool min_depth_reached_{false};
   GraspStage stage_{GraspStage::DEPTH_APPROACH};
   int stable_cycles_{0};
   rclcpp::Time last_status_stamp_;
