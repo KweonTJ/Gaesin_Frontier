@@ -88,6 +88,10 @@ def generate_launch_description():
     auto_eef_init_min_mask_pixels = LaunchConfiguration("auto_eef_init_min_mask_pixels")
     auto_eef_init_min_bbox_width_px = LaunchConfiguration("auto_eef_init_min_bbox_width_px")
     auto_eef_init_min_bbox_height_px = LaunchConfiguration("auto_eef_init_min_bbox_height_px")
+    start_calibrated_camera_info = LaunchConfiguration("start_calibrated_camera_info")
+    calibrated_camera_info_json_path = LaunchConfiguration("calibrated_camera_info_json_path")
+    calibrated_camera_image_topic = LaunchConfiguration("calibrated_camera_image_topic")
+    calibrated_camera_info_topic = LaunchConfiguration("calibrated_camera_info_topic")
     start_eef_camera_driver = LaunchConfiguration("start_eef_camera_driver")
     eef_camera_video_device = LaunchConfiguration("eef_camera_video_device")
     eef_camera_frame_id = LaunchConfiguration("eef_camera_frame_id")
@@ -95,6 +99,8 @@ def generate_launch_description():
     eef_camera_output_encoding = LaunchConfiguration("eef_camera_output_encoding")
     eef_camera_image_width = LaunchConfiguration("eef_camera_image_width")
     eef_camera_image_height = LaunchConfiguration("eef_camera_image_height")
+    eef_camera_name = LaunchConfiguration("eef_camera_name")
+    eef_camera_info_url = LaunchConfiguration("eef_camera_info_url")
     start_monitor_uploader = LaunchConfiguration("start_monitor_uploader")
     monitor_server = LaunchConfiguration("monitor_server")
     monitor_token = LaunchConfiguration("monitor_token")
@@ -126,8 +132,17 @@ def generate_launch_description():
             "eef_usb_camera_parent": eef_usb_camera_parent,
             "eef_usb_camera_xyz": eef_usb_camera_xyz,
             "eef_usb_camera_rpy": eef_usb_camera_rpy,
-        }.items(),
-    )
+            "start_eef_camera_driver": start_eef_camera_driver,
+            "eef_camera_video_device": eef_camera_video_device,
+            "eef_camera_frame_id": eef_camera_frame_id,
+            "eef_camera_pixel_format": eef_camera_pixel_format,
+            "eef_camera_output_encoding": eef_camera_output_encoding,
+            "eef_camera_image_width": eef_camera_image_width,
+            "eef_camera_image_height": eef_camera_image_height,
+            "eef_camera_name": eef_camera_name,
+            "eef_camera_info_url": eef_camera_info_url,
+            }.items(),
+        )
 
     grasp_stack_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
@@ -294,20 +309,20 @@ def generate_launch_description():
         condition=IfCondition(start_auto_eef_init_bbox),
     )
 
-    eef_camera_node = Node(
-        package="v4l2_camera",
-        executable="v4l2_camera_node",
-        namespace="eef_camera",
-        name="v4l2_camera",
+    calibrated_camera_info_node = Node(
+        package="astra_mini_calibration",
+        executable="camera_info_from_json.py",
+        name="astra_mini_camera_info_from_json",
         output="screen",
         parameters=[{
-            "video_device": eef_camera_video_device,
-            "camera_frame_id": eef_camera_frame_id,
-            "pixel_format": eef_camera_pixel_format,
-            "output_encoding": eef_camera_output_encoding,
-            "image_size": [320, 240],
+            "json_path": calibrated_camera_info_json_path,
+            "camera_info_key": "camera_info",
         }],
-        condition=IfCondition(start_eef_camera_driver),
+        remappings=[
+            ("image", calibrated_camera_image_topic),
+            ("camera_info", calibrated_camera_info_topic),
+        ],
+        condition=IfCondition(start_calibrated_camera_info),
     )
 
     monitor_uploader_node = Node(
@@ -689,8 +704,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_eef_init_color_mode",
-            default_value="yolo",
-            description="Target appearance to detect from the EEF RGB camera.",
+            default_value="auto",
+            description="Target appearance to detect from the EEF RGB camera when EEF auto init is enabled.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_min_mask_pixels",
@@ -706,6 +721,34 @@ def generate_launch_description():
             "auto_eef_init_min_bbox_height_px",
             default_value="12.0",
             description="Minimum EEF detected bbox height in pixels.",
+        ),
+        DeclareLaunchArgument(
+            "start_calibrated_camera_info",
+            default_value="true",
+            description="Publish calibrated Astra color camera_info from the saved JSON.",
+        ),
+        DeclareLaunchArgument(
+            "calibrated_camera_info_json_path",
+            default_value=PathJoinSubstitution([
+                EnvironmentVariable("HOME"),
+                "turtlebot3_ws",
+                "src",
+                "depth_perception",
+                "astra_mini_calibration",
+                "config",
+                "astra_mini_color.json",
+            ]),
+            description="Astra color calibration JSON used after the depth near-limit handoff.",
+        ),
+        DeclareLaunchArgument(
+            "calibrated_camera_image_topic",
+            default_value="/camera/color/image_raw",
+            description="Image topic paired with the calibrated Astra color camera_info.",
+        ),
+        DeclareLaunchArgument(
+            "calibrated_camera_info_topic",
+            default_value="/camera/color/camera_info_calibrated",
+            description="Calibrated Astra color camera_info topic.",
         ),
         DeclareLaunchArgument(
             "start_eef_camera_driver",
@@ -743,6 +786,27 @@ def generate_launch_description():
             description="EEF USB camera image height.",
         ),
         DeclareLaunchArgument(
+            "eef_camera_name",
+            default_value="eef_usb_camera",
+            description="Camera name used when loading and saving EEF USB camera calibration.",
+        ),
+        DeclareLaunchArgument(
+            "eef_camera_info_url",
+            default_value=[
+                "file://",
+                PathJoinSubstitution([
+                    EnvironmentVariable("HOME"),
+                    "turtlebot3_ws",
+                    "src",
+                    "mp_control",
+                    "calibration",
+                    "eef_camera",
+                    "eef_usb_camera.yaml",
+                ]),
+            ],
+            description="Camera calibration URL for the EEF USB camera.",
+        ),
+        DeclareLaunchArgument(
             "start_monitor_uploader",
             default_value="true",
             description="Start the upload-only Raspberry Pi monitor uploader.",
@@ -771,7 +835,7 @@ def generate_launch_description():
         TimerAction(
             period=control_start_delay,
             actions=[
-                eef_camera_node,
+                calibrated_camera_info_node,
                 grasp_stack_launch,
                 leader_task_manager_launch,
                 leader_beacon_launch,

@@ -5,7 +5,7 @@ mp_control_node:
     eef_bbox_topic: /target/eef_tracked_bbox
     eef_init_bbox_topic: /target/eef_init_bbox
     depth_topic: /camera/depth/image_raw
-    camera_info_topic: /camera/color/camera_info
+    camera_info_topic: /camera/color/camera_info_calibrated
     eef_camera_info_topic: /eef_camera/camera_info
     eef_auto_init_enable_topic: /target/eef_auto_init_enable
     base_hold_topic: /target/base_hold
@@ -57,14 +57,18 @@ mp_control_node:
     grasp_offset_y: 0.0
     grasp_offset_z: 0.0
 
-    # Use fallback intrinsics if the EEF USB camera publishes image_raw without camera_info.
-    allow_eef_camera_info_fallback: true
-    eef_camera_fallback_width_px: 640
-    eef_camera_fallback_height_px: 480
+    # Real EEF refinement/triangulation requires calibrated camera_info from v4l2_camera.
+    # Keep fallback disabled so a missing calibration file is visible during real tests.
+    allow_eef_camera_info_fallback: false
+    eef_camera_fallback_width_px: 320
+    eef_camera_fallback_height_px: 240
     eef_camera_fallback_fx: 554.0
     eef_camera_fallback_fy: 554.0
     eef_refinement_switch_distance_m: 0.12
     eef_refinement_start_depth_m: 0.47
+    min_depth_handoff_margin_m: 0.02
+    min_depth_handoff_bbox_area_ratio: 0.30
+    min_depth_handoff_bbox_height_ratio: 0.75
     # Front depth is trusted only until 0.47 m. Once that near limit is reached,
     # depth is ignored and front RGB + EEF RGB triangulation keeps the base
     # approaching until color_triangulation_base_stop_object_x_m.
