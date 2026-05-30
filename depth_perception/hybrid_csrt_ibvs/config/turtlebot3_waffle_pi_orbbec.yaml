@@ -36,13 +36,13 @@ csrt_ibvs_node:
     reinitialize_while_tracking: false
     accept_detector_bbox_while_tracking: true
     lock_tracked_bbox_size: true
-    detector_bbox_override_timeout_s: 0.75
+    detector_bbox_override_timeout_s: 2.5
     reinit_min_iou: 0.10
     reinit_max_center_jump_ratio: 0.35
     enable_base_yaw: true
     force_straight_approach: false
-    loss_frame_limit: 8
-    watchdog_timeout_s: 0.7
+    loss_frame_limit: 20
+    watchdog_timeout_s: 1.5
     min_bbox_size_px: 12
 
     # Desired target pose in image/depth space.
@@ -51,21 +51,21 @@ csrt_ibvs_node:
     # Keep the base moving past Astra's 0.47 m near reliable depth limit.
     # mp_control stops the base at 0.30 m using front RGB + EEF RGB triangulation.
     desired_depth_m: 0.30
-    desired_area_ratio: 0.08
+    desired_area_ratio: 0.12
 
     # Real pickup recenters the YOLO/CSRT bbox before and during approach.
     yaw_gain: 0.8
-    linear_gain: 0.65
+    linear_gain: 0.85
     area_gain: 1.2
     x_deadband_norm: 0.055
     y_deadband_norm: 0.035
     depth_deadband_m: 0.025
     area_deadband_ratio: 0.006
-    approach_yaw_gate_norm: 0.25
+    approach_yaw_gate_norm: 0.35
     straight_approach_depth_m: 1.20
-    min_forward_approach_x: 0.045
-    max_linear_x: 0.10
-    max_angular_z: 0.25
+    min_forward_approach_x: 0.06
+    max_linear_x: 0.14
+    max_angular_z: 0.35
 
     # Optional OpenManipulator-X / MoveIt Servo tuning.
     arm_lateral_gain: 0.05

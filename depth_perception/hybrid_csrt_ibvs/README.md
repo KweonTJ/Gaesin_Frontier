@@ -161,8 +161,10 @@ Forward motion is gated when the target is far from the image center. This preve
 
 ## Recommended tuning order
 
-1. Keep `max_linear_x <= 0.10` and `max_angular_z <= 0.45` for first real-robot tests.
-2. Tune `desired_depth_m` first. For grasping/pickup experiments, start around `0.40–0.50 m`.
+1. Keep `max_linear_x <= 0.14` and `max_angular_z <= 0.35` for the current leader approach tests.
+2. Tune `desired_depth_m` first. In the current grasp stack it is `0.30 m`,
+   while `mp_control` ignores new depth samples below `0.47 m` and switches to
+   RGB triangulation.
 3. Tune `yaw_gain` until the target recenters smoothly without oscillation.
 4. Tune `linear_gain` only after yaw behavior is stable.
 5. If depth is noisy, increase `depth_roi_radius_px` from `6` to `8` or `10`.
@@ -197,6 +199,66 @@ This package does not require YOLO every frame. The clean hybrid strategy is:
 
 Any detector can connect by publishing `[x, y, w, h]` to `/target/init_bbox`.
 
+## Real robot integration notes
+
+Current leader grasp integration keeps CSRT in the front-camera path and bypasses
+CSRT only in the end-effector camera path.
+
+Front RGB-D camera:
+
+1. `mp_control/tools/auto_init_bbox.py` publishes the YOLO-selected object box to
+   `/target/init_bbox`.
+2. Front YOLO target locking is disabled in the real launch so the bbox can grow
+   naturally during close approach.
+3. `hybrid_csrt_ibvs` initializes from `/target/init_bbox` and publishes the
+   tracked result to `/target/tracked_bbox`.
+4. With `accept_detector_bbox_while_tracking: true`, fresh detector bboxes can
+   override the active bbox while CSRT remains the short-dropout backup.
+5. `mp_control` consumes `/target/tracked_bbox` as the primary object bbox for
+   base approach, depth handoff, and arm-start decisions.
+
+End-effector RGB camera:
+
+1. The EEF `hybrid_csrt_ibvs` node may still be launched and can publish
+   `/target/eef_tracked_bbox` for debugging.
+2. Real grasp control currently consumes `/target/eef_init_bbox` directly from
+   the EEF YOLO auto detector instead of `/target/eef_tracked_bbox`.
+3. This avoids the near-field case where a partial EEF CSRT box leaves a
+   persistent pixel error while MoveIt Servo is already close to a collision or
+   singularity.
+
+Current real approach defaults:
+
+```yaml
+desired_depth_m: 0.30
+desired_area_ratio: 0.12
+min_valid_depth_m: 0.47
+linear_gain: 0.85
+approach_yaw_gate_norm: 0.35
+min_forward_approach_x: 0.06
+max_linear_x: 0.14
+max_angular_z: 0.35
+```
+
+The front tracker/base controller continues approaching to the 0.30 m target.
+When depth falls back to bbox area, the real config uses `desired_area_ratio:
+0.12` so the base still commands forward motion after the object first crosses
+the Astra near-depth limit; the previous `0.08` target could settle with
+`vx=0.000` while the grasp stack was still waiting for close-range handoff.
+`mp_control` stops trusting new front depth at 0.47 m and then narrows the
+remaining distance with front RGB + EEF RGB triangulation.
+
+The active real-robot configuration is in:
+
+```text
+mp_control/config/mp_control_real_params.yaml
+mp_control/launch/real_pick_place.launch.py
+```
+
+To return EEF grasp refinement to CSRT, set `eef_bbox_topic` back to
+`/target/eef_tracked_bbox` in `mp_control_real_params.yaml` and tune the EEF
+tracker config in `config/eef_usb_camera.yaml`.
+
 ## Safety defaults
 
 - publishes zero velocity when tracking is lost
@@ -204,4 +266,3 @@ Any detector can connect by publishing `[x, y, w, h]` to `/target/init_bbox`.
 - clamps base velocity and angular velocity
 - stops forward/depth motion below `emergency_stop_depth_m`
 - uses small conservative gains for TurtleBot3 first tests
-

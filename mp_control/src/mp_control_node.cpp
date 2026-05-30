@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include <builtin_interfaces/msg/duration.hpp>
 #include <control_msgs/action/gripper_command.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
@@ -20,10 +22,13 @@
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <trajectory_msgs/msg/joint_trajectory.hpp>
+#include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2/LinearMath/Transform.h>
 #include <tf2/LinearMath/Vector3.h>
@@ -87,6 +92,9 @@ public:
     eef_camera_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
       eef_camera_info_topic_, sensor_qos,
       [this](const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { onEefCameraInfo(msg); });
+    joint_state_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+      joint_state_topic_, default_qos,
+      [this](const sensor_msgs::msg::JointState::ConstSharedPtr msg) { onJointState(msg); });
     start_sub_ = create_subscription<std_msgs::msg::Bool>(
       start_topic_, default_qos,
       [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
@@ -103,6 +111,9 @@ public:
       });
 
     twist_pub_ = create_publisher<geometry_msgs::msg::TwistStamped>(twist_topic_, default_qos);
+    joint_trajectory_pub_ =
+      create_publisher<trajectory_msgs::msg::JointTrajectory>(
+      joint_trajectory_topic_, default_qos);
     status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_, status_qos);
     cargo_event_pub_ = create_publisher<std_msgs::msg::String>(cargo_event_topic_, default_qos);
     cargo_current_id_pub_ =
@@ -127,9 +138,10 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "mp_control started: bbox=%s depth=%s camera_info=%s eef_bbox=%s eef_camera_info=%s twist=%s target_frame=%s eef_frame=%s auto_start_on_bbox=%s eef_refinement=%s",
+      "mp_control started: bbox=%s depth=%s camera_info=%s eef_bbox=%s eef_camera_info=%s twist=%s joint_trajectory=%s target_frame=%s eef_frame=%s auto_start_on_bbox=%s eef_refinement=%s",
       bbox_topic_.c_str(), depth_topic_.c_str(), camera_info_topic_.c_str(),
       eef_bbox_topic_.c_str(), eef_camera_info_topic_.c_str(), twist_topic_.c_str(),
+      joint_trajectory_topic_.c_str(),
       target_frame_.c_str(), end_effector_frame_.c_str(),
       auto_start_on_bbox_ ? "true" : "false",
       use_eef_refinement_ ? "true" : "false");
@@ -189,9 +201,12 @@ private:
     eef_camera_info_topic_ = declare_parameter<std::string>("eef_camera_info_topic", "/eef_camera/camera_info");
     eef_auto_init_enable_topic_ =
       declare_parameter<std::string>("eef_auto_init_enable_topic", "/target/eef_auto_init_enable");
-    base_hold_topic_ = declare_parameter<std::string>("base_hold_topic", "/target/base_hold");
-    twist_topic_ = declare_parameter<std::string>("twist_topic", "/servo_node/delta_twist_cmds");
-    start_topic_ = declare_parameter<std::string>("start_topic", "/mp_control/start");
+	    base_hold_topic_ = declare_parameter<std::string>("base_hold_topic", "/target/base_hold");
+	    twist_topic_ = declare_parameter<std::string>("twist_topic", "/servo_node/delta_twist_cmds");
+	    joint_state_topic_ = declare_parameter<std::string>("joint_state_topic", "/joint_states");
+	    joint_trajectory_topic_ =
+	      declare_parameter<std::string>("joint_trajectory_topic", "/arm_controller/joint_trajectory");
+	    start_topic_ = declare_parameter<std::string>("start_topic", "/mp_control/start");
     cancel_topic_ = declare_parameter<std::string>("cancel_topic", "/mp_control/cancel");
     status_topic_ = declare_parameter<std::string>("status_topic", "/mp_control/status");
     cargo_event_topic_ = declare_parameter<std::string>("cargo_event_topic", "/cargo/events");
@@ -227,9 +242,10 @@ private:
       declare_parameter<bool>("auto_init_eef_tracker_from_object", true);
     use_depthless_triangulation_ =
       declare_parameter<bool>("use_depthless_triangulation", false);
-    use_color_triangulation_after_min_depth_ =
-      declare_parameter<bool>("use_color_triangulation_after_min_depth", false);
-    command_rate_hz_ = declare_parameter<double>("command_rate_hz", 20.0);
+	    use_color_triangulation_after_min_depth_ =
+	      declare_parameter<bool>("use_color_triangulation_after_min_depth", false);
+	    use_joint_pregrasp_ = declare_parameter<bool>("use_joint_pregrasp", true);
+	    command_rate_hz_ = declare_parameter<double>("command_rate_hz", 20.0);
     max_target_age_s_ = declare_parameter<double>("max_target_age_s", 0.6);
     linear_gain_ = declare_parameter<double>("linear_gain", 0.9);
     max_linear_speed_ = declare_parameter<double>("max_linear_speed", 0.025);
@@ -245,6 +261,8 @@ private:
     eef_refinement_switch_distance_m_ = declare_parameter<double>("eef_refinement_switch_distance_m", 0.12);
     eef_refinement_start_depth_m_ =
       declare_parameter<double>("eef_refinement_start_depth_m", min_valid_depth_m_);
+    eef_yolo_pre_enable_depth_m_ =
+      declare_parameter<double>("eef_yolo_pre_enable_depth_m", eef_refinement_start_depth_m_);
     min_depth_handoff_margin_m_ =
       declare_parameter<double>("min_depth_handoff_margin_m", 0.02);
     min_depth_handoff_bbox_area_ratio_ =
@@ -268,7 +286,27 @@ private:
       declare_parameter<double>("object_pregrasp_lower_standoff_m", 0.02);
     object_pregrasp_min_lower_z_m_ =
       declare_parameter<double>("object_pregrasp_min_lower_z_m", 0.12);
-    eef_center_tolerance_px_ = declare_parameter<double>("eef_center_tolerance_px", 18.0);
+	    object_pregrasp_enable_lowering_ =
+	      declare_parameter<bool>("object_pregrasp_enable_lowering", false);
+	    joint_pregrasp_ready_positions_ =
+	      declare_parameter<std::vector<double>>(
+	      "pregrasp_ready_joint_positions", std::vector<double>{0.0, 0.65, -0.85, -1.20});
+	    joint_pregrasp_reverse_joint3_delta_ =
+	      declare_parameter<bool>("pregrasp_reverse_joint3_delta", true);
+	    joint_pregrasp_hold_current_duration_s_ =
+	      declare_parameter<double>("pregrasp_hold_current_duration_s", 0.15);
+	    joint_pregrasp_move_duration_s_ =
+	      declare_parameter<double>("pregrasp_move_duration_s", 1.2);
+	    joint_pregrasp_settle_s_ =
+	      declare_parameter<double>("pregrasp_settle_s", 0.5);
+	    joint_pregrasp_min_positions_ =
+	      declare_parameter<std::vector<double>>(
+	      "pregrasp_joint_min_positions", std::vector<double>{-3.14, -1.79, -0.94, -1.79});
+	    joint_pregrasp_max_positions_ =
+	      declare_parameter<std::vector<double>>(
+	      "pregrasp_joint_max_positions", std::vector<double>{3.14, 1.57, 1.38, 2.04});
+	    eef_center_tolerance_px_ = declare_parameter<double>("eef_center_tolerance_px", 18.0);
+    eef_close_tolerance_px_ = declare_parameter<double>("eef_close_tolerance_px", eef_center_tolerance_px_);
     eef_depth_tolerance_m_ = declare_parameter<double>("eef_depth_tolerance_m", 0.018);
     eef_refine_lateral_gain_ = declare_parameter<double>("eef_refine_lateral_gain", 0.8);
     eef_refine_depth_gain_ = declare_parameter<double>("eef_refine_depth_gain", 0.5);
@@ -284,6 +322,14 @@ private:
     triangulation_min_range_m_ = declare_parameter<double>("triangulation_min_range_m", 0.06);
     triangulation_max_range_m_ = declare_parameter<double>("triangulation_max_range_m", 1.0);
     triangulation_max_ray_gap_m_ = declare_parameter<double>("triangulation_max_ray_gap_m", 0.08);
+    use_eef_front_camera_extrinsic_override_ =
+      declare_parameter<bool>("use_eef_front_camera_extrinsic_override", false);
+    eef_front_camera_offset_x_m_ =
+      declare_parameter<double>("eef_front_camera_offset_x_m", 0.0);
+    eef_front_camera_offset_y_m_ =
+      declare_parameter<double>("eef_front_camera_offset_y_m", 0.0);
+    eef_front_camera_offset_z_m_ =
+      declare_parameter<double>("eef_front_camera_offset_z_m", 0.0);
     color_triangulation_base_stop_object_x_m_ =
       declare_parameter<double>("color_triangulation_base_stop_object_x_m", 0.30);
     color_triangulation_min_object_x_m_ =
@@ -314,6 +360,8 @@ private:
     depth_roi_radius_px_ = std::max(0, depth_roi_radius_px_);
     eef_refinement_switch_distance_m_ = std::max(0.01, eef_refinement_switch_distance_m_);
     eef_refinement_start_depth_m_ = std::max(min_valid_depth_m_, eef_refinement_start_depth_m_);
+    eef_yolo_pre_enable_depth_m_ =
+      std::max(eef_refinement_start_depth_m_, eef_yolo_pre_enable_depth_m_);
     min_depth_handoff_margin_m_ = std::max(0.0, min_depth_handoff_margin_m_);
     min_depth_handoff_bbox_area_ratio_ =
       clampValue(min_depth_handoff_bbox_area_ratio_, 0.0, 1.0);
@@ -330,9 +378,25 @@ private:
     eef_final_depth_m_ = std::max(0.0, eef_final_depth_m_);
     object_pregrasp_standoff_m_ = std::max(0.0, object_pregrasp_standoff_m_);
     object_pregrasp_min_z_m_ = std::max(0.0, object_pregrasp_min_z_m_);
-    object_pregrasp_lower_standoff_m_ = std::max(0.0, object_pregrasp_lower_standoff_m_);
-    object_pregrasp_min_lower_z_m_ = std::max(0.0, object_pregrasp_min_lower_z_m_);
-    eef_center_tolerance_px_ = std::max(1.0, eef_center_tolerance_px_);
+	    object_pregrasp_lower_standoff_m_ = std::max(0.0, object_pregrasp_lower_standoff_m_);
+	    object_pregrasp_min_lower_z_m_ = std::max(0.0, object_pregrasp_min_lower_z_m_);
+	    joint_pregrasp_ready_positions_ =
+	      normalizedJointVector(joint_pregrasp_ready_positions_, {0.0, 0.65, -0.85, -1.20});
+	    joint_pregrasp_min_positions_ =
+	      normalizedJointVector(joint_pregrasp_min_positions_, {-3.14, -1.79, -0.94, -1.79});
+	    joint_pregrasp_max_positions_ =
+	      normalizedJointVector(joint_pregrasp_max_positions_, {3.14, 1.57, 1.38, 2.04});
+	    for (std::size_t i = 0; i < arm_joint_names_.size(); ++i) {
+	      if (joint_pregrasp_min_positions_[i] > joint_pregrasp_max_positions_[i]) {
+	        std::swap(joint_pregrasp_min_positions_[i], joint_pregrasp_max_positions_[i]);
+	      }
+	    }
+	    joint_pregrasp_hold_current_duration_s_ =
+	      std::max(0.0, joint_pregrasp_hold_current_duration_s_);
+	    joint_pregrasp_move_duration_s_ = std::max(0.2, joint_pregrasp_move_duration_s_);
+	    joint_pregrasp_settle_s_ = std::max(0.0, joint_pregrasp_settle_s_);
+	    eef_center_tolerance_px_ = std::max(1.0, eef_center_tolerance_px_);
+    eef_close_tolerance_px_ = std::max(eef_center_tolerance_px_, eef_close_tolerance_px_);
     eef_depth_tolerance_m_ = std::max(0.001, eef_depth_tolerance_m_);
     eef_refine_max_linear_speed_ = std::max(0.0, eef_refine_max_linear_speed_);
     triangulation_extend_tolerance_m_ = std::max(0.005, triangulation_extend_tolerance_m_);
@@ -341,6 +405,15 @@ private:
     triangulation_min_range_m_ = std::max(0.01, triangulation_min_range_m_);
     triangulation_max_range_m_ = std::max(triangulation_min_range_m_, triangulation_max_range_m_);
     triangulation_max_ray_gap_m_ = std::max(0.005, triangulation_max_ray_gap_m_);
+    if (!std::isfinite(eef_front_camera_offset_x_m_)) {
+      eef_front_camera_offset_x_m_ = 0.0;
+    }
+    if (!std::isfinite(eef_front_camera_offset_y_m_)) {
+      eef_front_camera_offset_y_m_ = 0.0;
+    }
+    if (!std::isfinite(eef_front_camera_offset_z_m_)) {
+      eef_front_camera_offset_z_m_ = 0.0;
+    }
     color_triangulation_base_stop_object_x_m_ =
       std::max(0.01, color_triangulation_base_stop_object_x_m_);
     color_triangulation_min_object_x_m_ =
@@ -459,6 +532,33 @@ private:
     latest_eef_camera_info_ = info;
   }
 
+  void onJointState(const sensor_msgs::msg::JointState::ConstSharedPtr msg)
+  {
+    if (msg->name.empty() || msg->position.size() < msg->name.size()) {
+      return;
+    }
+
+    std::array<double, 4> positions{};
+    std::array<bool, 4> found{false, false, false, false};
+    for (std::size_t i = 0; i < msg->name.size(); ++i) {
+      for (std::size_t joint_index = 0; joint_index < arm_joint_names_.size(); ++joint_index) {
+        if (msg->name[i] == arm_joint_names_[joint_index]) {
+          positions[joint_index] = msg->position[i];
+          found[joint_index] = true;
+          break;
+        }
+      }
+    }
+
+    if (!std::all_of(found.begin(), found.end(), [](bool value) {return value;})) {
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    latest_arm_joint_positions_ = positions;
+    latest_joint_state_stamp_ = now();
+  }
+
   void startSequence()
   {
     active_ = true;
@@ -471,6 +571,9 @@ private:
       latest_eef_bbox_.reset();
     }
     object_pregrasp_horizontal_done_ = false;
+    joint_pregrasp_sent_ = false;
+    joint_pregrasp_done_ = false;
+    joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
     latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -501,6 +604,9 @@ private:
       latest_eef_bbox_.reset();
     }
     object_pregrasp_horizontal_done_ = false;
+    joint_pregrasp_sent_ = false;
+    joint_pregrasp_done_ = false;
+    joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
     latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -534,12 +640,14 @@ private:
     bool command_published = false;
     if (useColorTriangulationAfterMinDepth()) {
       std::string color_reason;
-      auto depth_reference = maybe_object ? maybe_object : latestDepthObjectInTarget();
+      auto front_size_object = estimateObjectPointFromFrontBboxSize();
+      auto depth_reference = front_size_object ? front_size_object :
+        (maybe_object ? maybe_object : latestDepthObjectInTarget());
       if (depth_reference) {
         prepareEefColorTriangulation(*depth_reference, &color_reason);
       } else {
         publishEefAutoInitEnable(true);
-        color_reason = "latched depth object for color triangulation";
+        color_reason = "depth limit reached; end-effector YOLO enabled";
       }
 
       auto maybe_color_object = triangulateObjectPoint(&color_reason, false);
@@ -553,16 +661,23 @@ private:
       }
 
       if (!maybe_color_object) {
-        if (depth_reference) {
-          maybe_object = depth_reference;
+        const bool front_size_close_ready =
+          front_size_object &&
+          (front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_;
+        if (front_size_close_ready) {
+          maybe_object = front_size_object;
           using_latched_depth_for_pregrasp = true;
           object_block_reason.clear();
+          std::ostringstream status;
+          status << "color triangulation unavailable; using close front bbox-size object for EEF pregrasp: "
+                 << color_reason;
+          publishStatus(status.str());
         } else {
           stable_cycles_ = 0;
           publishBaseHold(false);
           publishStop();
           std::ostringstream status;
-          status << "after depth limit; waiting for color triangulation: "
+          status << "after depth limit; waiting for close-range color triangulation: "
                  << color_reason
                  << "; base continuing toward object_x="
                  << color_triangulation_base_stop_object_x_m_;
@@ -570,8 +685,35 @@ private:
           return;
         }
       } else {
-        maybe_object = maybe_color_object;
-        object_block_reason.clear();
+        const double color_goal_x = maybe_color_object->point.x + grasp_offset_x_;
+        const bool front_size_close_ready =
+          front_size_object &&
+          (front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_;
+        if (color_goal_x > color_triangulation_base_stop_object_x_m_ && front_size_close_ready) {
+          maybe_object = front_size_object;
+          using_latched_depth_for_pregrasp = true;
+          object_block_reason.clear();
+          std::ostringstream status;
+          status << "color triangulation still far object_x=" << color_goal_x
+                 << "; using close front bbox-size object for EEF pregrasp";
+          publishStatus(status.str());
+        } else {
+          maybe_object = maybe_color_object;
+          object_block_reason.clear();
+        }
+      }
+
+      if (!maybe_object) {
+        stable_cycles_ = 0;
+        publishBaseHold(false);
+        publishStop();
+        std::ostringstream status;
+        status << "after depth limit; waiting for close-range color triangulation: "
+               << color_reason
+               << "; base continuing toward object_x="
+               << color_triangulation_base_stop_object_x_m_;
+        publishStatus(status.str());
+        return;
       }
 
       const double color_goal_x = maybe_object->point.x + grasp_offset_x_;
@@ -646,15 +788,22 @@ private:
       use_eef_refinement_ &&
       (!use_color_triangulation_after_min_depth_ || object_x_ready_for_eef) &&
       eef_candidate;
-    if (use_eef_now) {
-      publishBaseHold(true);
-      bool extension_cmd_published = false;
-      if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
-        return;
-      }
-      if (!prepareEefRefinement(object)) {
-        return;
-      }
+	    if (use_eef_now) {
+	      publishBaseHold(true);
+	      const bool joint_pregrasp_ready =
+	        !use_joint_pregrasp_ || updateJointPregrasp();
+	      if (!joint_pregrasp_ready) {
+	        return;
+	      }
+	      if (!use_joint_pregrasp_) {
+	        bool extension_cmd_published = false;
+	        if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
+	          return;
+	        }
+	      }
+	      if (!prepareEefRefinement(object)) {
+	        return;
+	      }
       stage_ = GraspStage::EEF_REFINE;
       stable_cycles_ = 0;
       publishStatus("base stopped, depth+EEF ready; arm extended toward object and switching to refinement", true);
@@ -727,6 +876,51 @@ private:
     return latest_depth_object_in_target_;
   }
 
+  std::optional<geometry_msgs::msg::PointStamped> estimateObjectPointFromFrontBboxSize()
+  {
+    Bbox bbox;
+    CameraInfo info;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (!latest_bbox_ || !latest_camera_info_) {
+        return std::nullopt;
+      }
+      bbox = *latest_bbox_;
+      info = *latest_camera_info_;
+    }
+
+    if ((now() - bbox.stamp).seconds() > max_target_age_s_ ||
+        !shouldHandoffByBboxSize(bbox, info)) {
+      return std::nullopt;
+    }
+
+    const auto range_m = estimateRangeFromBboxSize(bbox, info);
+    if (!range_m) {
+      return std::nullopt;
+    }
+
+    const double u = bbox.x + 0.5 * bbox.width;
+    const double v = bbox.y + 0.5 * bbox.height;
+    geometry_msgs::msg::PointStamped object_camera;
+    object_camera.header.stamp = builtin_interfaces::msg::Time();
+    object_camera.header.frame_id = camera_frame_override_.empty() ? info.frame_id : camera_frame_override_;
+    object_camera.point.z = *range_m;
+    object_camera.point.x = (u - info.cx) * (*range_m) / info.fx;
+    object_camera.point.y = (v - info.cy) * (*range_m) / info.fy;
+
+    try {
+      auto object_in_target = tf_buffer_.transform(object_camera, target_frame_);
+      rememberObjectDepth(*range_m);
+      rememberDepthObjectPoint(object_in_target);
+      return object_in_target;
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "front bbox size object TF transform failed: %s", ex.what());
+      return std::nullopt;
+    }
+  }
+
   bool prepareEefColorTriangulation(
     const geometry_msgs::msg::PointStamped & object_in_target,
     std::string * block_reason)
@@ -755,10 +949,12 @@ private:
       return true;
     }
 
-    if (last_eef_init_bbox_stamp_.nanoseconds() == 0 ||
-        (stamp - last_eef_init_bbox_stamp_).seconds() >= eef_init_bbox_republish_period_s_) {
-      if (publishProjectedEefInitBbox(object_in_target, info)) {
-        last_eef_init_bbox_stamp_ = stamp;
+    if (auto_init_eef_tracker_from_object_) {
+      if (last_eef_init_bbox_stamp_.nanoseconds() == 0 ||
+          (stamp - last_eef_init_bbox_stamp_).seconds() >= eef_init_bbox_republish_period_s_) {
+        if (publishProjectedEefInitBbox(object_in_target, info)) {
+          last_eef_init_bbox_stamp_ = stamp;
+        }
       }
     }
 
@@ -955,22 +1151,44 @@ private:
       return;
     }
 
-    const double u = bbox.x + 0.5 * bbox.width;
-    const double v = bbox.y + 0.5 * bbox.height;
+    const double bbox_u = bbox.x + 0.5 * bbox.width;
+    const double bbox_v = bbox.y + 0.5 * bbox.height;
+    const bool projected_object_range_valid =
+      std::isfinite(object_in_eef_camera.point.z) &&
+      object_in_eef_camera.point.z > 0.0;
+    const double projected_u = projected_object_range_valid ?
+      info.fx * object_in_eef_camera.point.x / object_in_eef_camera.point.z + info.cx :
+      std::numeric_limits<double>::quiet_NaN();
+    const double projected_v = projected_object_range_valid ?
+      info.fy * object_in_eef_camera.point.y / object_in_eef_camera.point.z + info.cy :
+      std::numeric_limits<double>::quiet_NaN();
+    const bool projected_center_valid =
+      std::isfinite(projected_u) && std::isfinite(projected_v) &&
+      projected_u >= 0.0 && projected_u < static_cast<double>(info.width) &&
+      projected_v >= 0.0 && projected_v < static_cast<double>(info.height);
+    const double u = projected_center_valid ? projected_u : bbox_u;
+    const double v = projected_center_valid ? projected_v : bbox_v;
     const double err_u_px = u - info.cx;
     const double err_v_px = v - info.cy;
-    const double z_m = std::max(eef_final_depth_m_, object_in_eef_camera.point.z);
+    const double z_m = projected_center_valid ?
+      clampValue(
+        object_in_eef_camera.point.z,
+        eef_final_depth_m_,
+        eef_refinement_start_depth_m_) :
+      eef_refinement_switch_distance_m_;
     const double lateral_m = err_u_px * z_m / info.fx;
     const double vertical_m = err_v_px * z_m / info.fy;
-    const double depth_error_m = object_in_eef_camera.point.z - eef_final_depth_m_;
-    rememberMeasuredObjectWidth(bbox.width * object_in_eef_camera.point.z / info.fx);
 
+    const double center_tolerance_px = scaledEefTolerancePx(eef_center_tolerance_px_, info);
+    const double close_tolerance_px = scaledEefTolerancePx(eef_close_tolerance_px_, info);
     const bool centered =
-      std::abs(err_u_px) <= eef_center_tolerance_px_ &&
-      std::abs(err_v_px) <= eef_center_tolerance_px_;
-    const bool at_depth = std::abs(depth_error_m) <= eef_depth_tolerance_m_;
+      std::abs(err_u_px) <= center_tolerance_px &&
+      std::abs(err_v_px) <= center_tolerance_px;
+    const bool close_ready =
+      std::abs(err_u_px) <= close_tolerance_px &&
+      std::abs(err_v_px) <= close_tolerance_px;
 
-    if (centered && at_depth) {
+    if (close_ready) {
       stable_cycles_ += 1;
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
@@ -987,7 +1205,11 @@ private:
         }
         publishStatus("eef camera refined grasp reached; width-aware gripper command sent", true);
       } else {
-        publishStatus("eef camera aligned; holding before closing");
+        std::ostringstream hold_status;
+        hold_status << "eef camera close-ready; holding before closing"
+                    << " pixel_err=(" << err_u_px << ", " << err_v_px << ")"
+                    << " strict_centered=" << (centered ? "true" : "false");
+        publishStatus(hold_status.str());
       }
       return;
     }
@@ -1002,14 +1224,16 @@ private:
     cmd.twist.linear.y = clampValue(
       eef_refine_lateral_gain_ * vertical_m,
       -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
-    cmd.twist.linear.z = clampValue(
-      eef_refine_depth_gain_ * depth_error_m,
-      -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
+    cmd.twist.linear.z = 0.0;
     twist_pub_->publish(cmd);
 
     std::ostringstream status;
-    status << "eef refine pixel_err=(" << err_u_px << ", " << err_v_px
-           << ") depth_err=" << depth_error_m
+    status << "eef refine pixel_err=(" << err_u_px << ", " << err_v_px << ")"
+           << " feature_err=(" << (bbox_u - u) << ", " << (bbox_v - v) << ")"
+           << " feature_source=" << (projected_center_valid ? "front_projection" : "eef_bbox")
+           << " range_cmd=disabled"
+           << " close_tol_px=" << close_tolerance_px
+           << " eef_resolution=" << info.width << "x" << info.height
            << " cmd_frame=" << eef_camera_frame;
     publishStatus(status.str());
   }
@@ -1040,6 +1264,156 @@ private:
     return triangulateObjectPoint(block_reason);
   }
 
+  std::vector<double> normalizedJointVector(
+    const std::vector<double> & values,
+    const std::array<double, 4> & fallback) const
+  {
+    if (values.size() != arm_joint_names_.size()) {
+      return std::vector<double>(fallback.begin(), fallback.end());
+    }
+    return values;
+  }
+
+  builtin_interfaces::msg::Duration durationFromSeconds(double seconds) const
+  {
+    builtin_interfaces::msg::Duration duration;
+    const auto safe_seconds = std::max(0.0, seconds);
+    const auto whole_seconds = static_cast<std::int32_t>(std::floor(safe_seconds));
+    duration.sec = whole_seconds;
+    duration.nanosec =
+      static_cast<std::uint32_t>(std::round((safe_seconds - whole_seconds) * 1e9));
+    if (duration.nanosec >= 1000000000U) {
+      duration.sec += 1;
+      duration.nanosec -= 1000000000U;
+    }
+    return duration;
+  }
+
+  std::string formatJointArray(const std::array<double, 4> & values) const
+  {
+    std::ostringstream out;
+    out << "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (i > 0) {
+        out << ", ";
+      }
+      out << values[i];
+    }
+    out << "]";
+    return out.str();
+  }
+
+  std::optional<std::array<double, 4>> latestArmJointPositions()
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!latest_arm_joint_positions_ ||
+        latest_joint_state_stamp_.nanoseconds() == 0 ||
+        (now() - latest_joint_state_stamp_).seconds() > max_target_age_s_) {
+      return std::nullopt;
+    }
+    return latest_arm_joint_positions_;
+  }
+
+  std::array<double, 4> clampJointPregraspTarget(const std::array<double, 4> & positions) const
+  {
+    std::array<double, 4> clamped = positions;
+    for (std::size_t i = 0; i < clamped.size(); ++i) {
+      clamped[i] = clampValue(
+        clamped[i], joint_pregrasp_min_positions_[i], joint_pregrasp_max_positions_[i]);
+    }
+    return clamped;
+  }
+
+  std::array<double, 4> jointPregraspTargetFromCurrent(
+    const std::array<double, 4> & current) const
+  {
+    std::array<double, 4> target{};
+    for (std::size_t i = 0; i < target.size(); ++i) {
+      target[i] = joint_pregrasp_ready_positions_[i];
+    }
+    if (joint_pregrasp_reverse_joint3_delta_) {
+      target[2] = current[2] - (target[2] - current[2]);
+    }
+    return clampJointPregraspTarget(target);
+  }
+
+  void appendJointTrajectoryPoint(
+    trajectory_msgs::msg::JointTrajectory & msg,
+    const std::array<double, 4> & positions,
+    double time_from_start_s) const
+  {
+    trajectory_msgs::msg::JointTrajectoryPoint point;
+    point.positions.assign(positions.begin(), positions.end());
+    point.time_from_start = durationFromSeconds(time_from_start_s);
+    msg.points.push_back(point);
+  }
+
+  void publishJointPregraspTrajectory(
+    const std::array<double, 4> & current,
+    const std::array<double, 4> & target)
+  {
+    trajectory_msgs::msg::JointTrajectory msg;
+    msg.header.stamp = now();
+    msg.joint_names.assign(arm_joint_names_.begin(), arm_joint_names_.end());
+
+    double trajectory_time_s = 0.0;
+    if (joint_pregrasp_hold_current_duration_s_ > 0.0) {
+      trajectory_time_s += joint_pregrasp_hold_current_duration_s_;
+      appendJointTrajectoryPoint(msg, clampJointPregraspTarget(current), trajectory_time_s);
+    }
+    trajectory_time_s += joint_pregrasp_move_duration_s_;
+    appendJointTrajectoryPoint(msg, target, trajectory_time_s);
+
+    joint_trajectory_pub_->publish(msg);
+  }
+
+  bool updateJointPregrasp()
+  {
+    if (joint_pregrasp_done_) {
+      return true;
+    }
+
+    const auto stamp = now();
+    if (joint_pregrasp_sent_) {
+      const double elapsed_s = (stamp - joint_pregrasp_start_stamp_).seconds();
+      const double wait_s =
+        joint_pregrasp_hold_current_duration_s_ +
+        joint_pregrasp_move_duration_s_ +
+        joint_pregrasp_settle_s_;
+      if (elapsed_s >= wait_s) {
+        joint_pregrasp_done_ = true;
+        publishStatus("joint pregrasp complete; switching to EEF refinement", true);
+        return true;
+      }
+
+      std::ostringstream status;
+      status << "waiting for joint pregrasp trajectory: elapsed="
+             << elapsed_s << "/" << wait_s;
+      publishStatus(status.str());
+      return false;
+    }
+
+    auto current = latestArmJointPositions();
+    if (!current) {
+      publishStatus("waiting for arm joint_states before joint pregrasp");
+      return false;
+    }
+
+    const auto target = jointPregraspTargetFromCurrent(*current);
+    publishJointPregraspTrajectory(*current, target);
+    joint_pregrasp_sent_ = true;
+    joint_pregrasp_start_stamp_ = stamp;
+    object_pregrasp_horizontal_done_ = true;
+
+    std::ostringstream status;
+    status << "moving arm to joint pregrasp: current=" << formatJointArray(*current)
+           << " target=" << formatJointArray(target)
+           << " joint3_reverse_delta="
+           << (joint_pregrasp_reverse_joint3_delta_ ? "true" : "false");
+    publishStatus(status.str(), true);
+    return false;
+  }
+
   bool moveArmToObjectPregraspPose(
     const geometry_msgs::msg::TransformStamped & eef_tf,
     const geometry_msgs::msg::PointStamped & object_in_target,
@@ -1058,8 +1432,11 @@ private:
         std::abs(safe_target_z - eef_z) <= triangulation_extend_tolerance_m_) {
       object_pregrasp_horizontal_done_ = true;
     }
+    if (object_pregrasp_horizontal_done_ && !object_pregrasp_enable_lowering_) {
+      return true;
+    }
 
-    const double target_z = object_pregrasp_horizontal_done_ ?
+    const double target_z = object_pregrasp_horizontal_done_ && object_pregrasp_enable_lowering_ ?
       std::max(
         object_in_target.point.z + grasp_offset_z_ + object_pregrasp_lower_standoff_m_,
         object_pregrasp_min_lower_z_m_) :
@@ -1215,6 +1592,12 @@ private:
     if (!eef_ray) {
       return std::nullopt;
     }
+    if (use_eef_front_camera_extrinsic_override_) {
+      eef_ray->origin = front_ray->origin + tf2::Vector3(
+        eef_front_camera_offset_x_m_,
+        eef_front_camera_offset_y_m_,
+        eef_front_camera_offset_z_m_);
+    }
 
     const tf2::Vector3 w0 = front_ray->origin - eef_ray->origin;
     const double a = front_ray->direction.dot(front_ray->direction);
@@ -1267,7 +1650,10 @@ private:
       std::ostringstream status;
       status << "stereo triangulation object=(" << point.point.x << ", "
              << point.point.y << ", " << point.point.z
-             << ") ray_gap=" << ray_gap;
+             << ") ray_gap=" << ray_gap
+             << " eef_front_offset=(" << eef_front_camera_offset_x_m_ << ", "
+             << eef_front_camera_offset_y_m_ << ", " << eef_front_camera_offset_z_m_ << ")"
+             << " offset_override=" << (use_eef_front_camera_extrinsic_override_ ? "true" : "false");
       publishStatus(status.str());
     }
     return point;
@@ -1354,8 +1740,10 @@ private:
     const double u = bbox.x + 0.5 * bbox.width;
     const double v = bbox.y + 0.5 * bbox.height;
     if (use_color_triangulation_after_min_depth_ && shouldHandoffByBboxSize(bbox, info)) {
-      const double handoff_depth = eef_refinement_start_depth_m_;
+      const double handoff_depth =
+        estimateRangeFromBboxSize(bbox, info).value_or(eef_refinement_start_depth_m_);
       rememberObjectDepth(handoff_depth);
+      maybePreEnableEefYolo(handoff_depth);
 
       geometry_msgs::msg::PointStamped object_camera;
       object_camera.header.stamp = depth->header.stamp;
@@ -1377,6 +1765,7 @@ private:
       reason << "minimum depth reached by bbox size"
              << " area_ratio=" << bboxAreaRatio(bbox, info)
              << " height_ratio=" << bboxHeightRatio(bbox, info)
+             << " estimated_range=" << handoff_depth
              << "; switching to color triangulation";
       setBlockReason(block_reason, reason.str());
       return std::nullopt;
@@ -1391,6 +1780,7 @@ private:
         const auto near_limit_depth = nearLimitDepthInBbox(*depth, info, bbox);
         if (near_limit_depth) {
           rememberObjectDepth(*near_limit_depth);
+          maybePreEnableEefYolo(*near_limit_depth);
 
           geometry_msgs::msg::PointStamped object_camera;
           object_camera.header.stamp = depth->header.stamp;
@@ -1423,6 +1813,7 @@ private:
       return std::nullopt;
     }
     rememberObjectDepth(*depth_m);
+    maybePreEnableEefYolo(*depth_m);
     rememberMeasuredObjectWidth(bbox.width * (*depth_m) / info.fx);
 
     geometry_msgs::msg::PointStamped object_camera;
@@ -1610,6 +2001,22 @@ private:
     return samples[samples.size() / 2];
   }
 
+  std::optional<double> estimateRangeFromBboxSize(
+    const Bbox & bbox,
+    const CameraInfo & info) const
+  {
+    if (bbox.height <= 2.0 || info.fy <= 0.0 || object_height_m_ <= 0.0) {
+      return std::nullopt;
+    }
+
+    const double range_m = object_height_m_ * info.fy / bbox.height;
+    if (!std::isfinite(range_m) || range_m <= 0.0) {
+      return std::nullopt;
+    }
+
+    return clampValue(range_m, color_triangulation_min_object_x_m_, eef_refinement_start_depth_m_);
+  }
+
   double bboxAreaRatio(const Bbox & bbox, const CameraInfo & info) const
   {
     const double image_width = std::max(1.0, static_cast<double>(info.width));
@@ -1638,6 +2045,15 @@ private:
       area_ratio >= min_depth_handoff_bbox_area_ratio_) ||
       (min_depth_handoff_bbox_height_ratio_ > 0.0 &&
       height_ratio >= min_depth_handoff_bbox_height_ratio_);
+  }
+
+  double scaledEefTolerancePx(double tolerance_px, const CameraInfo & info) const
+  {
+    const double baseline_width = static_cast<double>(std::max(1, eef_camera_fallback_width_px_));
+    const double baseline_height = static_cast<double>(std::max(1, eef_camera_fallback_height_px_));
+    const double width_scale = static_cast<double>(std::max<std::uint32_t>(1U, info.width)) / baseline_width;
+    const double height_scale = static_cast<double>(std::max<std::uint32_t>(1U, info.height)) / baseline_height;
+    return std::max(1.0, tolerance_px * std::min(width_scale, height_scale));
   }
 
   std::optional<double> depthPixelMeters(const sensor_msgs::msg::Image & depth, int row, int col) const
@@ -1703,6 +2119,18 @@ private:
         depth_m <= eef_refinement_start_depth_m_ + min_depth_handoff_margin_m_) {
       min_depth_reached_ = true;
     }
+  }
+
+  void maybePreEnableEefYolo(double depth_m)
+  {
+    if (!use_eef_refinement_ ||
+        !use_color_triangulation_after_min_depth_ ||
+        !std::isfinite(depth_m) ||
+        depth_m > eef_yolo_pre_enable_depth_m_) {
+      return;
+    }
+
+    publishEefAutoInitEnable(true);
   }
 
   void rememberDepthObjectPoint(const geometry_msgs::msg::PointStamped & object_in_target)
@@ -1916,10 +2344,12 @@ private:
   std::string depth_topic_;
   std::string camera_info_topic_;
   std::string eef_camera_info_topic_;
-  std::string eef_auto_init_enable_topic_;
-  std::string base_hold_topic_;
-  std::string twist_topic_;
-  std::string start_topic_;
+	  std::string eef_auto_init_enable_topic_;
+	  std::string base_hold_topic_;
+	  std::string twist_topic_;
+	  std::string joint_state_topic_;
+	  std::string joint_trajectory_topic_;
+	  std::string start_topic_;
   std::string cancel_topic_;
   std::string status_topic_;
   std::string cargo_event_topic_;
@@ -1940,10 +2370,11 @@ private:
   bool use_eef_refinement_{true};
   bool wait_for_base_approach_{false};
   bool auto_init_eef_tracker_from_object_{true};
-  bool allow_eef_camera_info_fallback_{true};
-  bool use_depthless_triangulation_{false};
-  bool use_color_triangulation_after_min_depth_{false};
-  double command_rate_hz_{20.0};
+	  bool allow_eef_camera_info_fallback_{true};
+	  bool use_depthless_triangulation_{false};
+	  bool use_color_triangulation_after_min_depth_{false};
+	  bool use_joint_pregrasp_{true};
+	  double command_rate_hz_{20.0};
   double max_target_age_s_{0.6};
   double linear_gain_{0.9};
   double max_linear_speed_{0.025};
@@ -1958,6 +2389,7 @@ private:
   double grasp_offset_z_{0.0};
   double eef_refinement_switch_distance_m_{0.12};
   double eef_refinement_start_depth_m_{0.47};
+  double eef_yolo_pre_enable_depth_m_{0.47};
   double min_depth_handoff_margin_m_{0.02};
   double min_depth_handoff_bbox_area_ratio_{0.30};
   double min_depth_handoff_bbox_height_ratio_{0.75};
@@ -1972,9 +2404,19 @@ private:
   double eef_final_depth_m_{0.08};
   double object_pregrasp_standoff_m_{0.08};
   double object_pregrasp_min_z_m_{0.50};
-  double object_pregrasp_lower_standoff_m_{0.02};
-  double object_pregrasp_min_lower_z_m_{0.12};
-  double eef_center_tolerance_px_{18.0};
+	  double object_pregrasp_lower_standoff_m_{0.02};
+	  double object_pregrasp_min_lower_z_m_{0.12};
+	  bool object_pregrasp_enable_lowering_{false};
+	  std::array<std::string, 4> arm_joint_names_{{"joint1", "joint2", "joint3", "joint4"}};
+	  std::vector<double> joint_pregrasp_ready_positions_{0.0, 0.65, -0.85, -1.20};
+	  bool joint_pregrasp_reverse_joint3_delta_{true};
+	  double joint_pregrasp_hold_current_duration_s_{0.15};
+	  double joint_pregrasp_move_duration_s_{1.2};
+	  double joint_pregrasp_settle_s_{0.5};
+	  std::vector<double> joint_pregrasp_min_positions_{-3.14, -1.79, -0.94, -1.79};
+	  std::vector<double> joint_pregrasp_max_positions_{3.14, 1.57, 1.38, 2.04};
+	  double eef_center_tolerance_px_{18.0};
+  double eef_close_tolerance_px_{18.0};
   double eef_depth_tolerance_m_{0.018};
   double eef_refine_lateral_gain_{0.8};
   double eef_refine_depth_gain_{0.5};
@@ -1988,6 +2430,10 @@ private:
   double triangulation_min_range_m_{0.06};
   double triangulation_max_range_m_{1.0};
   double triangulation_max_ray_gap_m_{0.08};
+  bool use_eef_front_camera_extrinsic_override_{false};
+  double eef_front_camera_offset_x_m_{0.0};
+  double eef_front_camera_offset_y_m_{0.0};
+  double eef_front_camera_offset_z_m_{0.0};
   double color_triangulation_base_stop_object_x_m_{0.30};
   double color_triangulation_min_object_x_m_{0.05};
   int eef_camera_fallback_width_px_{640};
@@ -2012,13 +2458,15 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr bbox_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr init_bbox_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr eef_bbox_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr eef_camera_info_sub_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_sub_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
-  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+	  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+	  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
+	  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr eef_camera_info_sub_;
+	  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
+	  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_sub_;
+	  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
+	  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_;
+	  rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr joint_trajectory_pub_;
+	  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_event_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_current_id_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr eef_init_bbox_pub_;
@@ -2040,21 +2488,26 @@ private:
   std::optional<double> latest_object_depth_m_;
   rclcpp::Time latest_object_depth_stamp_;
   std::optional<geometry_msgs::msg::PointStamped> latest_depth_object_in_target_;
-  rclcpp::Time latest_depth_object_stamp_;
-  sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
+	  rclcpp::Time latest_depth_object_stamp_;
+	  sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
+	  std::optional<std::array<double, 4>> latest_arm_joint_positions_;
+	  rclcpp::Time latest_joint_state_stamp_;
 
-  bool active_{false};
+	  bool active_{false};
   bool done_{false};
   bool open_sent_{false};
   bool close_sent_{false};
-  bool eef_refinement_requested_{false};
-  bool object_pregrasp_horizontal_done_{false};
-  bool min_depth_reached_{false};
-  GraspStage stage_{GraspStage::DEPTH_APPROACH};
-  int stable_cycles_{0};
-  rclcpp::Time last_status_stamp_;
-  rclcpp::Time last_eef_init_bbox_stamp_;
-};
+	  bool eef_refinement_requested_{false};
+	  bool object_pregrasp_horizontal_done_{false};
+	  bool joint_pregrasp_sent_{false};
+	  bool joint_pregrasp_done_{false};
+	  bool min_depth_reached_{false};
+	  GraspStage stage_{GraspStage::DEPTH_APPROACH};
+	  int stable_cycles_{0};
+	  rclcpp::Time last_status_stamp_;
+	  rclcpp::Time last_eef_init_bbox_stamp_;
+	  rclcpp::Time joint_pregrasp_start_stamp_;
+	};
 
 }  // namespace mp_control
 

@@ -242,8 +242,8 @@ def generate_launch_description():
             "yolo_imgsz": ParameterValue(auto_init_yolo_imgsz, value_type=int),
             "yolo_class_name": auto_init_yolo_class_name,
             "yolo_max_detections": ParameterValue(auto_init_yolo_max_detections, value_type=int),
-            "yolo_lock_target": True,
-            "yolo_min_accept_confidence": 0.30,
+            "yolo_lock_target": False,
+            "yolo_min_accept_confidence": 0.15,
             "yolo_locked_min_accept_confidence": 0.35,
             "yolo_max_center_jump_ratio": 0.08,
             "yolo_anchor_max_center_jump_ratio": 0.18,
@@ -268,12 +268,12 @@ def generate_launch_description():
             "bbox_topic": auto_eef_init_bbox_topic,
             "status_topic": auto_eef_init_bbox_status_topic,
             "enable_topic": "/target/eef_auto_init_enable",
-            "start_enabled": False,
+            "start_enabled": True,
             "color_mode": auto_eef_init_color_mode,
             "min_mask_pixels": ParameterValue(auto_eef_init_min_mask_pixels, value_type=int),
             "min_bbox_width_px": ParameterValue(auto_eef_init_min_bbox_width_px, value_type=float),
             "min_bbox_height_px": ParameterValue(auto_eef_init_min_bbox_height_px, value_type=float),
-            "max_bbox_area_ratio": ParameterValue(auto_init_max_bbox_area_ratio, value_type=float),
+            "max_bbox_area_ratio": 0.98,
             "min_bbox_aspect_ratio": ParameterValue(auto_init_min_bbox_aspect_ratio, value_type=float),
             "max_bbox_aspect_ratio": ParameterValue(auto_init_max_bbox_aspect_ratio, value_type=float),
             "roi_min_x_ratio": ParameterValue(auto_init_roi_min_x_ratio, value_type=float),
@@ -303,8 +303,11 @@ def generate_launch_description():
             "yolo_imgsz": ParameterValue(auto_init_yolo_imgsz, value_type=int),
             "yolo_class_name": auto_init_yolo_class_name,
             "yolo_max_detections": ParameterValue(auto_init_yolo_max_detections, value_type=int),
-            "continuous_publish": False,
-            "continuous_publish_period_s": 0.5,
+            "yolo_lock_target": False,
+            "continuous_publish": True,
+            "continuous_publish_period_s": 0.35,
+            "reuse_last_bbox_on_loss": True,
+            "lock_first_bbox": False,
         }],
         condition=IfCondition(start_auto_eef_init_bbox),
     )
@@ -520,12 +523,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_min_bbox_width_px",
-            default_value="20.0",
+            default_value="12.0",
             description="Minimum detected bbox width in pixels.",
         ),
         DeclareLaunchArgument(
             "auto_init_min_bbox_height_px",
-            default_value="20.0",
+            default_value="12.0",
             description="Minimum detected bbox height in pixels.",
         ),
         DeclareLaunchArgument(
@@ -659,12 +662,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_yolo_confidence",
-            default_value="0.05",
+            default_value="0.01",
             description="YOLO inference threshold; accepted boxes are still filtered by the lock/accept confidence gates.",
         ),
         DeclareLaunchArgument(
             "auto_init_yolo_imgsz",
-            default_value="640",
+            default_value="1280",
             description="YOLO inference image size.",
         ),
         DeclareLaunchArgument(
@@ -674,7 +677,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_yolo_max_detections",
-            default_value="5",
+            default_value="10",
             description="Maximum YOLO detections to inspect per frame.",
         ),
         DeclareLaunchArgument(
@@ -704,7 +707,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_eef_init_color_mode",
-            default_value="auto",
+            default_value="yolo",
             description="Target appearance to detect from the EEF RGB camera when EEF auto init is enabled.",
         ),
         DeclareLaunchArgument(
@@ -714,12 +717,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_eef_init_min_bbox_width_px",
-            default_value="12.0",
+            default_value="8.0",
             description="Minimum EEF detected bbox width in pixels.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_min_bbox_height_px",
-            default_value="12.0",
+            default_value="8.0",
             description="Minimum EEF detected bbox height in pixels.",
         ),
         DeclareLaunchArgument(
