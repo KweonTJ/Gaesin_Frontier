@@ -93,7 +93,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--square-size", type=float, default=0.020, help="Checkerboard square size in meters")
     parser.add_argument(
         "--output-dir",
-        default="mp_control/calibration/stereo/validation",
+        default="calibration/stereo/validation",
         help="Directory for report CSV/TXT and overlay images",
     )
     parser.add_argument("--synthetic-test-only", action="store_true", help="Run synthetic triangulation test only")
@@ -139,7 +139,13 @@ def parse_args() -> argparse.Namespace:
         default=30,
         help="Save stream overlay images every N processed frames; 0 disables overlay image saving",
     )
-    parser.add_argument("--display", action="store_true", help="Show live validation overlay window")
+    parser.add_argument("--display", action="store_true", help="Show validation overlay window")
+    parser.add_argument(
+        "--display-wait-ms",
+        type=int,
+        default=1,
+        help="OpenCV wait time for saved-image overlays; 0 waits for a key",
+    )
 
     parser.add_argument("--max-mean-reproj-error-px", type=float, default=2.0)
     parser.add_argument("--max-max-reproj-error-px", type=float, default=8.0)
@@ -839,6 +845,50 @@ def process_pair(
         board_cols=board_cols,
         square_size=square_size,
     )
+
+
+def show_saved_pair_overlays(
+    pair_results: Sequence[PairResult],
+    overlay_dir: Path,
+    wait_ms: int,
+) -> None:
+    for result in pair_results:
+        front_overlay_path = overlay_dir / f"front_{result.pair_index:03d}_corners.png"
+        eef_overlay_path = overlay_dir / f"eef_{result.pair_index:03d}_corners.png"
+        front_overlay = cv2.imread(str(front_overlay_path), cv2.IMREAD_COLOR)
+        eef_overlay = cv2.imread(str(eef_overlay_path), cv2.IMREAD_COLOR)
+        if front_overlay is None or eef_overlay is None:
+            continue
+
+        combined = stack_overlays(front_overlay, eef_overlay)
+        lines = [
+            f"pair {result.pair_index:03d}",
+            f"valid: {'yes' if not result.failure_reason else 'no'}",
+        ]
+        if result.failure_reason:
+            lines.append(result.failure_reason)
+        else:
+            lines.append(f"reproj mean/max: {result.total_reproj_mean_px:.3f}/{result.total_reproj_max_px:.3f}px")
+            lines.append(f"epipolar mean: {result.epipolar_mean_px:.3f}px")
+            lines.append(f"front range: {result.front_board_distance_m:.4f}m")
+            lines.append(f"eef range: {result.eef_board_distance_m:.4f}m")
+        cv2.rectangle(combined, (0, 0), (min(combined.shape[1], 620), 26 * len(lines) + 12), (0, 0, 0), -1)
+        for index, line in enumerate(lines):
+            cv2.putText(
+                combined,
+                line,
+                (12, 26 + 26 * index),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 0) if index == 1 and not result.failure_reason else (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        cv2.imshow("front/eef stereo validation", combined)
+        key = cv2.waitKey(max(0, wait_ms)) & 0xFF
+        if key in (ord("q"), 27):
+            break
+    cv2.destroyAllWindows()
 
 
 def finite_mean(values: Iterable[float]) -> float:
@@ -1575,6 +1625,8 @@ def run_image_validation(calib: CalibData, args: argparse.Namespace) -> int:
     print(f"\nreport written to: {output_dir / 'report.txt'}")
     print(f"per-pair CSV written to: {output_dir / 'per_pair_errors.csv'}")
     print(f"corner overlays written to: {overlay_dir}")
+    if args.display:
+        show_saved_pair_overlays(pair_results, overlay_dir, args.display_wait_ms)
     return 1 if verdict == "FAIL" else 0
 
 
