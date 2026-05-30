@@ -37,10 +37,18 @@ min_depth_handoff_bbox_height_ratio: 0.40
 color_triangulation_base_stop_object_x_m: 0.30
 arm_start_max_object_x_m: 0.30
 use_fallback_bbox_for_control: true
+start_servo_on_start: false
 use_joint_pregrasp: true
 pregrasp_ready_joint_positions: [0.0, 0.65, -0.85, -1.20]
 pregrasp_reverse_joint3_delta: true
+pregrasp_joint_tolerance_rad: 0.04
+pregrasp_republish_period_s: 1.0
 object_pregrasp_standoff_m: 0.08
+use_eef_rpy_refinement: true
+eef_hold_current_rpy: true
+eef_forward_after_align: true
+eef_forward_distance_m: 0.05
+eef_forward_speed_mps: 0.012
 position_tolerance_m: 0.035
 close_after_stable_cycles: 4
 ```
@@ -56,9 +64,18 @@ Meaning:
 - `use_fallback_bbox_for_control`: `mp_control` subscribes to the front YOLO
   `/target/init_bbox` as a fallback when `/target/tracked_bbox` becomes stale,
   so the close-range pregrasp handoff does not wait forever on CSRT output.
+- `start_servo_on_start`: disabled for real joint pregrasp. `servo_node` also
+  publishes `/arm_controller/joint_trajectory`, so starting it before pregrasp
+  can overwrite the one-shot joint trajectory with a hold/current command.
+  `mp_control` starts MoveIt Servo after joint pregrasp completes, just before
+  EEF visual refinement.
 - `use_joint_pregrasp`: real hardware sends `/arm_controller/joint_trajectory`
   before EEF refinement, avoiding MoveIt Servo collision scaling during arm
   extension.
+- `pregrasp_joint_tolerance_rad`: EEF refinement and gripper close are blocked
+  until `/joint_states` is actually within this tolerance of the pregrasp
+  target. If the arm controller misses the one-shot command, `mp_control`
+  republishes the same trajectory every `pregrasp_republish_period_s`.
 - `pregrasp_reverse_joint3_delta`: keeps the configured ready target as the
   reference but moves joint3 in the opposite direction from the current real
   hardware pose.
@@ -80,14 +97,42 @@ That means real grasp control consumes the EEF YOLO bbox directly. The EEF
 `hybrid_csrt_ibvs` node may still be launched for debugging, but `/target/eef_tracked_bbox`
 is not the active grasp-control input.
 
-EEF refinement uses pixel alignment only:
+EEF refinement uses pixel alignment plus current-RPY hold:
 
 ```yaml
-eef_close_tolerance_px: 55.0
+eef_close_tolerance_px: 70.0
 ```
 
 The tolerance is scaled from the configured EEF camera resolution, so the 320x240
 EEF camera and 640x480 front camera are not treated as equivalent pixel grids.
+The real EEF camera can show a tightly fitted box with the object center around
+60 px below the optical center; `70 px` treats that as close-ready. Once it is
+ready, `mp_control` keeps the captured EE roll/pitch/yaw, drives the EE forward
+for `eef_forward_distance_m`, then closes the gripper.
+
+The EEF camera must not update gripper width. Width-aware gripper commands use
+only the latest object width measured from the front depth image; if no valid
+front-depth width exists, the configured fallback width is used. EEF RGB is only
+for final position correction when the end effector is slightly misaligned.
+
+After EEF bbox alignment, the real grasp path captures the current EE
+roll/pitch/yaw as the hold reference, commands a short forward motion in
+`base_link`, then closes the gripper. This keeps the hand from reorienting while
+it advances into the object:
+
+```yaml
+use_eef_rpy_refinement: true
+eef_hold_current_rpy: true
+eef_rpy_tolerance_rad: 0.12
+eef_rpy_gain: 0.8
+eef_refine_max_angular_speed: 0.25
+eef_forward_after_align: true
+eef_forward_distance_m: 0.05
+eef_forward_speed_mps: 0.012
+```
+
+During this phase `/mp_control/status` reports `rpy_err=(roll, pitch, yaw)`,
+`rpy_ready`, and fixed-pose forward advance progress.
 
 ## Front-EEF RGB Triangulation
 

@@ -30,6 +30,8 @@
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <tf2/LinearMath/Matrix3x3.h>
+#include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Transform.h>
 #include <tf2/LinearMath/Vector3.h>
 #include <tf2_ros/buffer.h>
@@ -48,6 +50,11 @@ T clampValue(T value, T min_value, T max_value)
 double vectorNorm(double x, double y, double z)
 {
   return std::sqrt(x * x + y * y + z * z);
+}
+
+double normalizeAngle(double angle)
+{
+  return std::atan2(std::sin(angle), std::cos(angle));
 }
 }  // namespace
 
@@ -190,6 +197,15 @@ private:
     tf2::Vector3 direction;
   };
 
+  struct RpyError
+  {
+    double roll{0.0};
+    double pitch{0.0};
+    double yaw{0.0};
+    double norm{0.0};
+    bool ready{true};
+  };
+
   void readParameters()
   {
     bbox_topic_ = declare_parameter<std::string>("bbox_topic", "/target/tracked_bbox");
@@ -299,6 +315,10 @@ private:
 	      declare_parameter<double>("pregrasp_move_duration_s", 1.2);
 	    joint_pregrasp_settle_s_ =
 	      declare_parameter<double>("pregrasp_settle_s", 0.5);
+	    joint_pregrasp_tolerance_rad_ =
+	      declare_parameter<double>("pregrasp_joint_tolerance_rad", 0.04);
+	    joint_pregrasp_republish_period_s_ =
+	      declare_parameter<double>("pregrasp_republish_period_s", 1.0);
 	    joint_pregrasp_min_positions_ =
 	      declare_parameter<std::vector<double>>(
 	      "pregrasp_joint_min_positions", std::vector<double>{-3.14, -1.79, -0.94, -1.79});
@@ -311,6 +331,18 @@ private:
     eef_refine_lateral_gain_ = declare_parameter<double>("eef_refine_lateral_gain", 0.8);
     eef_refine_depth_gain_ = declare_parameter<double>("eef_refine_depth_gain", 0.5);
     eef_refine_max_linear_speed_ = declare_parameter<double>("eef_refine_max_linear_speed", 0.012);
+    use_eef_rpy_refinement_ = declare_parameter<bool>("use_eef_rpy_refinement", true);
+    eef_hold_current_rpy_ = declare_parameter<bool>("eef_hold_current_rpy", true);
+    eef_target_roll_rad_ = declare_parameter<double>("eef_target_roll_rad", 0.0);
+    eef_target_pitch_rad_ = declare_parameter<double>("eef_target_pitch_rad", 0.0);
+    eef_target_yaw_rad_ = declare_parameter<double>("eef_target_yaw_rad", 0.0);
+    eef_rpy_tolerance_rad_ = declare_parameter<double>("eef_rpy_tolerance_rad", 0.12);
+    eef_rpy_gain_ = declare_parameter<double>("eef_rpy_gain", 0.8);
+    eef_refine_max_angular_speed_ =
+      declare_parameter<double>("eef_refine_max_angular_speed", 0.25);
+    eef_forward_after_align_ = declare_parameter<bool>("eef_forward_after_align", true);
+    eef_forward_distance_m_ = declare_parameter<double>("eef_forward_distance_m", 0.05);
+    eef_forward_speed_mps_ = declare_parameter<double>("eef_forward_speed_mps", 0.012);
     triangulation_extend_x_m_ = declare_parameter<double>("triangulation_extend_x_m", 0.25);
     triangulation_extend_y_m_ = declare_parameter<double>("triangulation_extend_y_m", 0.0);
     triangulation_extend_z_m_ = declare_parameter<double>("triangulation_extend_z_m", 0.12);
@@ -395,10 +427,17 @@ private:
 	      std::max(0.0, joint_pregrasp_hold_current_duration_s_);
 	    joint_pregrasp_move_duration_s_ = std::max(0.2, joint_pregrasp_move_duration_s_);
 	    joint_pregrasp_settle_s_ = std::max(0.0, joint_pregrasp_settle_s_);
+	    joint_pregrasp_tolerance_rad_ = std::max(0.001, joint_pregrasp_tolerance_rad_);
+	    joint_pregrasp_republish_period_s_ = std::max(0.2, joint_pregrasp_republish_period_s_);
 	    eef_center_tolerance_px_ = std::max(1.0, eef_center_tolerance_px_);
     eef_close_tolerance_px_ = std::max(eef_center_tolerance_px_, eef_close_tolerance_px_);
     eef_depth_tolerance_m_ = std::max(0.001, eef_depth_tolerance_m_);
     eef_refine_max_linear_speed_ = std::max(0.0, eef_refine_max_linear_speed_);
+    eef_rpy_tolerance_rad_ = std::max(0.001, eef_rpy_tolerance_rad_);
+    eef_rpy_gain_ = std::max(0.0, eef_rpy_gain_);
+    eef_refine_max_angular_speed_ = std::max(0.0, eef_refine_max_angular_speed_);
+    eef_forward_distance_m_ = std::max(0.0, eef_forward_distance_m_);
+    eef_forward_speed_mps_ = std::max(0.0, eef_forward_speed_mps_);
     triangulation_extend_tolerance_m_ = std::max(0.005, triangulation_extend_tolerance_m_);
     triangulation_extend_gain_ = std::max(0.0, triangulation_extend_gain_);
     triangulation_extend_max_speed_ = std::max(0.0, triangulation_extend_max_speed_);
@@ -573,10 +612,14 @@ private:
     object_pregrasp_horizontal_done_ = false;
     joint_pregrasp_sent_ = false;
     joint_pregrasp_done_ = false;
+    joint_pregrasp_target_.reset();
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    resetEefRefinementMotionState();
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
     latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    servo_start_requested_ = false;
     publishEefAutoInitEnable(false);
     publishBaseHold(false);
     last_eef_init_bbox_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -606,10 +649,14 @@ private:
     object_pregrasp_horizontal_done_ = false;
     joint_pregrasp_sent_ = false;
     joint_pregrasp_done_ = false;
+    joint_pregrasp_target_.reset();
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    resetEefRefinementMotionState();
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
     latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    servo_start_requested_ = false;
     publishEefAutoInitEnable(false);
     publishBaseHold(false);
     stable_cycles_ = 0;
@@ -755,7 +802,7 @@ private:
     const auto & object = *maybe_object;
 
     if (stage_ == GraspStage::EEF_REFINE) {
-      updateEefRefinement(object);
+      updateEefRefinement(object, eef_tf);
       return;
     }
 
@@ -795,6 +842,10 @@ private:
 	      if (!joint_pregrasp_ready) {
 	        return;
 	      }
+	      if (!startMoveItServo()) {
+	        publishStatus("waiting for MoveIt Servo start before EEF refinement");
+	        return;
+	      }
 	      if (!use_joint_pregrasp_) {
 	        bool extension_cmd_published = false;
 	        if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
@@ -803,11 +854,12 @@ private:
 	      }
 	      if (!prepareEefRefinement(object)) {
 	        return;
-	      }
+      }
       stage_ = GraspStage::EEF_REFINE;
       stable_cycles_ = 0;
+      captureEefRpyReference(eef_tf);
       publishStatus("base stopped, depth+EEF ready; arm extended toward object and switching to refinement", true);
-      updateEefRefinement(object);
+      updateEefRefinement(object, eef_tf);
       return;
     }
 
@@ -1099,11 +1151,14 @@ private:
     return true;
   }
 
-  void updateEefRefinement(const geometry_msgs::msg::PointStamped & object_in_target)
+  void updateEefRefinement(
+    const geometry_msgs::msg::PointStamped & object_in_target,
+    const geometry_msgs::msg::TransformStamped & eef_tf)
   {
     if (!prepareEefRefinement(object_in_target)) {
       return;
     }
+    captureEefRpyReference(eef_tf);
 
     Bbox bbox;
     CameraInfo info;
@@ -1128,7 +1183,7 @@ private:
       }
     }
 
-    if ((now() - bbox.stamp).seconds() > max_target_age_s_) {
+    if ((now() - bbox.stamp).seconds() > max_target_age_s_ && !eef_forward_advance_active_) {
       publishStop();
       publishStatus("waiting for fresh end-effector visual feature bbox");
       return;
@@ -1187,8 +1242,24 @@ private:
     const bool close_ready =
       std::abs(err_u_px) <= close_tolerance_px &&
       std::abs(err_v_px) <= close_tolerance_px;
+    const RpyError rpy_error = computeEefRpyError(eef_tf);
+    const bool pose_ready = close_ready && rpy_error.ready;
 
-    if (close_ready) {
+    if (eef_forward_advance_active_) {
+      const double advanced_x = std::max(
+        0.0, eef_tf.transform.translation.x - eef_forward_start_x_m_);
+      if (advanced_x < eef_forward_distance_m_) {
+        publishEefForwardAdvanceCommand(rpy_error);
+        std::ostringstream status;
+        status << "eef aligned; advancing forward before grasp: advanced_x="
+               << advanced_x << "/" << eef_forward_distance_m_
+               << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
+               << ", " << rpy_error.yaw << ")"
+               << " cmd_frame=" << target_frame_;
+        publishStatus(status.str());
+        return;
+      }
+
       stable_cycles_ += 1;
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
@@ -1203,11 +1274,61 @@ private:
           std::lock_guard<std::mutex> lock(data_mutex_);
           eef_refinement_requested_ = false;
         }
-        publishStatus("eef camera refined grasp reached; width-aware gripper command sent", true);
+        publishStatus("eef fixed-pose forward advance complete; width-aware gripper command sent", true);
+      } else {
+        std::ostringstream status;
+        status << "eef forward advance complete; holding before closing"
+               << " advanced_x=" << advanced_x << "/" << eef_forward_distance_m_
+               << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
+               << ", " << rpy_error.yaw << ")";
+        publishStatus(status.str());
+      }
+      return;
+    }
+
+    if (pose_ready) {
+      if (eef_forward_after_align_ &&
+          eef_forward_distance_m_ > 0.0 &&
+          eef_forward_speed_mps_ > 0.0 &&
+          !eef_forward_advance_active_) {
+        eef_forward_advance_active_ = true;
+        eef_forward_start_stamp_ = now();
+        eef_forward_start_x_m_ = eef_tf.transform.translation.x;
+        stable_cycles_ = 0;
+        publishEefForwardAdvanceCommand(rpy_error);
+        std::ostringstream status;
+        status << "eef pixel+rpy aligned; starting fixed-pose forward advance before grasp"
+               << " distance=" << eef_forward_distance_m_
+               << " speed=" << eef_forward_speed_mps_
+               << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
+               << ", " << rpy_error.yaw << ")"
+               << " cmd_frame=" << target_frame_;
+        publishStatus(status.str(), true);
+        return;
+      }
+
+      stable_cycles_ += 1;
+      publishStop();
+      if (stable_cycles_ >= close_after_stable_cycles_) {
+        if (close_gripper_on_arrival_ && !close_sent_) {
+          sendGripperGraspForObject();
+          close_sent_ = true;
+          publishCargoEvent("picked", true);
+        }
+        done_ = true;
+        active_ = false;
+        {
+          std::lock_guard<std::mutex> lock(data_mutex_);
+          eef_refinement_requested_ = false;
+        }
+        publishStatus("eef camera refined grasp reached after fixed-pose forward advance; width-aware gripper command sent", true);
       } else {
         std::ostringstream hold_status;
         hold_status << "eef camera close-ready; holding before closing"
                     << " pixel_err=(" << err_u_px << ", " << err_v_px << ")"
+                    << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
+                    << ", " << rpy_error.yaw << ")"
+                    << " rpy_ready=" << (rpy_error.ready ? "true" : "false")
                     << " strict_centered=" << (centered ? "true" : "false");
         publishStatus(hold_status.str());
       }
@@ -1215,16 +1336,34 @@ private:
     }
 
     stable_cycles_ = 0;
+    eef_forward_advance_active_ = false;
     geometry_msgs::msg::TwistStamped cmd;
     cmd.header.stamp = now();
-    cmd.header.frame_id = eef_camera_frame;
-    cmd.twist.linear.x = clampValue(
+    cmd.header.frame_id = target_frame_;
+    tf2::Transform camera_to_target;
+    try {
+      geometry_msgs::msg::TransformStamped camera_tf_msg =
+        tf_buffer_.lookupTransform(target_frame_, eef_camera_frame, tf2::TimePointZero);
+      tf2::fromMsg(camera_tf_msg.transform, camera_to_target);
+    } catch (const tf2::TransformException & ex) {
+      publishStop();
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "end-effector camera command TF unavailable: %s", ex.what());
+      return;
+    }
+    const tf2::Vector3 linear_camera(
       eef_refine_lateral_gain_ * lateral_m,
-      -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
-    cmd.twist.linear.y = clampValue(
       eef_refine_lateral_gain_ * vertical_m,
-      -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
-    cmd.twist.linear.z = 0.0;
+      0.0);
+    const tf2::Vector3 linear_target = camera_to_target.getBasis() * linear_camera;
+    cmd.twist.linear.x = clampValue(
+      linear_target.x(), -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
+    cmd.twist.linear.y = clampValue(
+      linear_target.y(), -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
+    cmd.twist.linear.z = clampValue(
+      linear_target.z(), -eef_refine_max_linear_speed_, eef_refine_max_linear_speed_);
+    applyEefRpyCorrection(rpy_error, cmd);
     twist_pub_->publish(cmd);
 
     std::ostringstream status;
@@ -1233,8 +1372,11 @@ private:
            << " feature_source=" << (projected_center_valid ? "front_projection" : "eef_bbox")
            << " range_cmd=disabled"
            << " close_tol_px=" << close_tolerance_px
+           << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
+           << ", " << rpy_error.yaw << ")"
+           << " rpy_ready=" << (rpy_error.ready ? "true" : "false")
            << " eef_resolution=" << info.width << "x" << info.height
-           << " cmd_frame=" << eef_camera_frame;
+           << " cmd_frame=" << target_frame_;
     publishStatus(status.str());
   }
 
@@ -1367,6 +1509,102 @@ private:
     joint_trajectory_pub_->publish(msg);
   }
 
+  double maxJointError(
+    const std::array<double, 4> & current,
+    const std::array<double, 4> & target) const
+  {
+    double max_error = 0.0;
+    for (std::size_t i = 0; i < current.size(); ++i) {
+      max_error = std::max(max_error, std::abs(current[i] - target[i]));
+    }
+    return max_error;
+  }
+
+  std::array<double, 3> rpyFromTransform(
+    const geometry_msgs::msg::TransformStamped & transform_msg) const
+  {
+    tf2::Quaternion q;
+    tf2::fromMsg(transform_msg.transform.rotation, q);
+    double roll = 0.0;
+    double pitch = 0.0;
+    double yaw = 0.0;
+    tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
+    return {roll, pitch, yaw};
+  }
+
+  void resetEefRefinementMotionState()
+  {
+    eef_rpy_reference_.reset();
+    eef_forward_advance_active_ = false;
+    eef_forward_start_x_m_ = 0.0;
+    eef_forward_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  }
+
+  void captureEefRpyReference(const geometry_msgs::msg::TransformStamped & eef_tf)
+  {
+    if (!use_eef_rpy_refinement_ || !eef_hold_current_rpy_ || eef_rpy_reference_) {
+      return;
+    }
+    eef_rpy_reference_ = rpyFromTransform(eef_tf);
+  }
+
+  RpyError computeEefRpyError(const geometry_msgs::msg::TransformStamped & eef_tf) const
+  {
+    RpyError error;
+    if (!use_eef_rpy_refinement_) {
+      return error;
+    }
+
+    const auto current = rpyFromTransform(eef_tf);
+    std::array<double, 3> target{
+      eef_target_roll_rad_,
+      eef_target_pitch_rad_,
+      eef_target_yaw_rad_};
+    if (eef_hold_current_rpy_) {
+      target = eef_rpy_reference_.value_or(current);
+    }
+
+    error.roll = normalizeAngle(target[0] - current[0]);
+    error.pitch = normalizeAngle(target[1] - current[1]);
+    error.yaw = normalizeAngle(target[2] - current[2]);
+    error.norm = vectorNorm(error.roll, error.pitch, error.yaw);
+    error.ready =
+      std::abs(error.roll) <= eef_rpy_tolerance_rad_ &&
+      std::abs(error.pitch) <= eef_rpy_tolerance_rad_ &&
+      std::abs(error.yaw) <= eef_rpy_tolerance_rad_;
+    return error;
+  }
+
+  void applyEefRpyCorrection(
+    const RpyError & rpy_error,
+    geometry_msgs::msg::TwistStamped & cmd) const
+  {
+    if (!use_eef_rpy_refinement_) {
+      return;
+    }
+    cmd.twist.angular.x = clampValue(
+      eef_rpy_gain_ * rpy_error.roll,
+      -eef_refine_max_angular_speed_, eef_refine_max_angular_speed_);
+    cmd.twist.angular.y = clampValue(
+      eef_rpy_gain_ * rpy_error.pitch,
+      -eef_refine_max_angular_speed_, eef_refine_max_angular_speed_);
+    cmd.twist.angular.z = clampValue(
+      eef_rpy_gain_ * rpy_error.yaw,
+      -eef_refine_max_angular_speed_, eef_refine_max_angular_speed_);
+  }
+
+  void publishEefForwardAdvanceCommand(const RpyError & rpy_error)
+  {
+    geometry_msgs::msg::TwistStamped cmd;
+    cmd.header.stamp = now();
+    cmd.header.frame_id = target_frame_;
+    cmd.twist.linear.x = eef_forward_speed_mps_;
+    cmd.twist.linear.y = 0.0;
+    cmd.twist.linear.z = 0.0;
+    applyEefRpyCorrection(rpy_error, cmd);
+    twist_pub_->publish(cmd);
+  }
+
   bool updateJointPregrasp()
   {
     if (joint_pregrasp_done_) {
@@ -1380,15 +1618,37 @@ private:
         joint_pregrasp_hold_current_duration_s_ +
         joint_pregrasp_move_duration_s_ +
         joint_pregrasp_settle_s_;
-      if (elapsed_s >= wait_s) {
+      const auto current = latestArmJointPositions();
+      const bool can_check_reached = current && joint_pregrasp_target_;
+      const double max_error = can_check_reached ?
+        maxJointError(*current, *joint_pregrasp_target_) : -1.0;
+      if (elapsed_s >= wait_s && can_check_reached &&
+          max_error <= joint_pregrasp_tolerance_rad_) {
         joint_pregrasp_done_ = true;
-        publishStatus("joint pregrasp complete; switching to EEF refinement", true);
+        std::ostringstream status;
+        status << "joint pregrasp complete; max_joint_err=" << max_error
+               << " <= " << joint_pregrasp_tolerance_rad_
+               << "; switching to EEF refinement";
+        publishStatus(status.str(), true);
         return true;
+      }
+
+      if (elapsed_s >= wait_s && can_check_reached &&
+          (stamp - joint_pregrasp_last_publish_stamp_).seconds() >=
+          joint_pregrasp_republish_period_s_) {
+        publishJointPregraspTrajectory(*current, *joint_pregrasp_target_);
+        joint_pregrasp_last_publish_stamp_ = stamp;
       }
 
       std::ostringstream status;
       status << "waiting for joint pregrasp trajectory: elapsed="
              << elapsed_s << "/" << wait_s;
+      if (can_check_reached) {
+        status << " max_joint_err=" << max_error
+               << " tolerance=" << joint_pregrasp_tolerance_rad_;
+      } else {
+        status << " waiting_for_joint_state_or_target";
+      }
       publishStatus(status.str());
       return false;
     }
@@ -1402,7 +1662,9 @@ private:
     const auto target = jointPregraspTargetFromCurrent(*current);
     publishJointPregraspTrajectory(*current, target);
     joint_pregrasp_sent_ = true;
+    joint_pregrasp_target_ = target;
     joint_pregrasp_start_stamp_ = stamp;
+    joint_pregrasp_last_publish_stamp_ = stamp;
     object_pregrasp_horizontal_done_ = true;
 
     std::ostringstream status;
@@ -1637,7 +1899,7 @@ private:
       return std::nullopt;
     }
 
-    rememberMeasuredObjectWidth(eef_bbox.width * eef_range / eef_info.fx);
+    // EEF RGB is alignment-only; gripper width is updated only from front depth.
 
     geometry_msgs::msg::PointStamped point;
     point.header.stamp = stamp;
@@ -2225,15 +2487,19 @@ private:
     gripper_client_->async_send_goal(goal, options);
   }
 
-  void startMoveItServo()
+  bool startMoveItServo()
   {
+    if (servo_start_requested_) {
+      return true;
+    }
     if (!servo_start_client_->wait_for_service(std::chrono::milliseconds(500))) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 1000,
         "MoveIt Servo start service unavailable: /servo_node/start_servo");
-      return;
+      return false;
     }
 
+    servo_start_requested_ = true;
     servo_start_client_->async_send_request(
       std::make_shared<Trigger::Request>(),
       [this](rclcpp::Client<Trigger>::SharedFuture future) {
@@ -2244,6 +2510,7 @@ private:
             response->message.c_str());
         }
       });
+    return true;
   }
 
   void publishStop()
@@ -2413,6 +2680,8 @@ private:
 	  double joint_pregrasp_hold_current_duration_s_{0.15};
 	  double joint_pregrasp_move_duration_s_{1.2};
 	  double joint_pregrasp_settle_s_{0.5};
+	  double joint_pregrasp_tolerance_rad_{0.04};
+	  double joint_pregrasp_republish_period_s_{1.0};
 	  std::vector<double> joint_pregrasp_min_positions_{-3.14, -1.79, -0.94, -1.79};
 	  std::vector<double> joint_pregrasp_max_positions_{3.14, 1.57, 1.38, 2.04};
 	  double eef_center_tolerance_px_{18.0};
@@ -2421,6 +2690,17 @@ private:
   double eef_refine_lateral_gain_{0.8};
   double eef_refine_depth_gain_{0.5};
   double eef_refine_max_linear_speed_{0.012};
+  bool use_eef_rpy_refinement_{true};
+  bool eef_hold_current_rpy_{true};
+  double eef_target_roll_rad_{0.0};
+  double eef_target_pitch_rad_{0.0};
+  double eef_target_yaw_rad_{0.0};
+  double eef_rpy_tolerance_rad_{0.12};
+  double eef_rpy_gain_{0.8};
+  double eef_refine_max_angular_speed_{0.25};
+  bool eef_forward_after_align_{true};
+  double eef_forward_distance_m_{0.05};
+  double eef_forward_speed_mps_{0.012};
   double triangulation_extend_x_m_{0.25};
   double triangulation_extend_y_m_{0.0};
   double triangulation_extend_z_m_{0.12};
@@ -2501,12 +2781,19 @@ private:
 	  bool object_pregrasp_horizontal_done_{false};
 	  bool joint_pregrasp_sent_{false};
 	  bool joint_pregrasp_done_{false};
+  bool eef_forward_advance_active_{false};
 	  bool min_depth_reached_{false};
+  bool servo_start_requested_{false};
+  std::optional<std::array<double, 4>> joint_pregrasp_target_;
+  std::optional<std::array<double, 3>> eef_rpy_reference_;
 	  GraspStage stage_{GraspStage::DEPTH_APPROACH};
 	  int stable_cycles_{0};
 	  rclcpp::Time last_status_stamp_;
 	  rclcpp::Time last_eef_init_bbox_stamp_;
 	  rclcpp::Time joint_pregrasp_start_stamp_;
+  rclcpp::Time joint_pregrasp_last_publish_stamp_;
+  rclcpp::Time eef_forward_start_stamp_;
+  double eef_forward_start_x_m_{0.0};
 	};
 
 }  // namespace mp_control
