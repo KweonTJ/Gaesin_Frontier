@@ -17,6 +17,7 @@
 #include <builtin_interfaces/msg/duration.hpp>
 #include <control_msgs/action/gripper_command.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -119,6 +120,7 @@ public:
       });
 
     twist_pub_ = create_publisher<geometry_msgs::msg::TwistStamped>(twist_topic_, default_qos);
+    base_cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>(base_cmd_vel_topic_, default_qos);
     joint_trajectory_pub_ =
       create_publisher<trajectory_msgs::msg::JointTrajectory>(
       joint_trajectory_topic_, default_qos);
@@ -162,7 +164,11 @@ private:
   {
     DEPTH_APPROACH,
     TRIANGULATION_EXTEND,
-    EEF_REFINE
+    EEF_REFINE,
+    HANDOFF_LIFT,
+    HANDOFF_ROTATE,
+    HANDOFF_PLACE,
+    HANDOFF_RELEASE
   };
 
   struct Bbox
@@ -230,6 +236,7 @@ private:
       declare_parameter<std::string>("eef_auto_init_enable_topic", "/target/eef_auto_init_enable");
 	    base_hold_topic_ = declare_parameter<std::string>("base_hold_topic", "/target/base_hold");
 	    twist_topic_ = declare_parameter<std::string>("twist_topic", "/servo_node/delta_twist_cmds");
+	    base_cmd_vel_topic_ = declare_parameter<std::string>("base_cmd_vel_topic", "/cmd_vel");
 	    joint_state_topic_ = declare_parameter<std::string>("joint_state_topic", "/joint_states");
 	    joint_trajectory_topic_ =
 	      declare_parameter<std::string>("joint_trajectory_topic", "/arm_controller/joint_trajectory");
@@ -405,6 +412,21 @@ private:
       declare_parameter<bool>("close_on_eef_bbox_shrink", false);
     eef_bbox_close_area_ratio_ =
       declare_parameter<double>("eef_bbox_close_area_ratio", 0.60);
+    handoff_after_grasp_ = declare_parameter<bool>("handoff_after_grasp", false);
+    handoff_lift_joint2_delta_rad_ =
+      declare_parameter<double>("handoff_lift_joint2_delta_rad", 0.25);
+    handoff_place_joint2_delta_rad_ =
+      declare_parameter<double>("handoff_place_joint2_delta_rad", -0.20);
+    handoff_joint_move_duration_s_ =
+      declare_parameter<double>("handoff_joint_move_duration_s", 1.0);
+    handoff_joint_settle_s_ =
+      declare_parameter<double>("handoff_joint_settle_s", 0.4);
+    handoff_rotate_angle_rad_ =
+      declare_parameter<double>("handoff_rotate_angle_rad", 3.14159265358979323846);
+    handoff_rotate_angular_speed_rad_s_ =
+      declare_parameter<double>("handoff_rotate_angular_speed_rad_s", 0.45);
+    handoff_release_settle_s_ =
+      declare_parameter<double>("handoff_release_settle_s", 0.5);
     triangulation_extend_x_m_ = declare_parameter<double>("triangulation_extend_x_m", 0.25);
     triangulation_extend_y_m_ = declare_parameter<double>("triangulation_extend_y_m", 0.0);
     triangulation_extend_z_m_ = declare_parameter<double>("triangulation_extend_z_m", 0.12);
@@ -530,6 +552,11 @@ private:
       clampValue(front_bbox_close_area_ratio_, 0.05, 1.0);
     eef_bbox_close_area_ratio_ =
       clampValue(eef_bbox_close_area_ratio_, 0.05, 1.0);
+    handoff_joint_move_duration_s_ = std::max(0.1, handoff_joint_move_duration_s_);
+    handoff_joint_settle_s_ = std::max(0.0, handoff_joint_settle_s_);
+    handoff_rotate_angular_speed_rad_s_ =
+      std::max(0.05, std::abs(handoff_rotate_angular_speed_rad_s_));
+    handoff_release_settle_s_ = std::max(0.0, handoff_release_settle_s_);
     triangulation_extend_tolerance_m_ = std::max(0.005, triangulation_extend_tolerance_m_);
     triangulation_extend_gain_ = std::max(0.0, triangulation_extend_gain_);
     triangulation_extend_max_speed_ = std::max(0.0, triangulation_extend_max_speed_);
@@ -712,6 +739,9 @@ private:
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_lift_controller_target_.reset();
+    handoff_place_controller_target_.reset();
     resetEefRefinementMotionState();
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
@@ -752,6 +782,9 @@ private:
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_lift_controller_target_.reset();
+    handoff_place_controller_target_.reset();
     resetEefRefinementMotionState();
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
@@ -762,6 +795,7 @@ private:
     stable_cycles_ = 0;
     stage_ = GraspStage::DEPTH_APPROACH;
     publishStop();
+    publishBaseStop();
     publishCargoEvent("cancelled", true);
     publishStatus(reason, true);
   }
@@ -769,6 +803,11 @@ private:
   void update()
   {
     if (!active_ || done_) {
+      return;
+    }
+
+    if (isHandoffStage(stage_)) {
+      updateHandoff();
       return;
     }
 
@@ -2887,6 +2926,10 @@ private:
   void completeGrasp(const std::string & status_text)
   {
     publishCargoEvent("picked", true);
+    if (handoff_after_grasp_) {
+      startHandoffSequence(status_text);
+      return;
+    }
     done_ = true;
     active_ = false;
     {
@@ -2896,6 +2939,186 @@ private:
     publishEefAutoInitEnable(false);
     publishBaseHold(false);
     publishStatus(status_text, true);
+  }
+
+  bool isHandoffStage(GraspStage stage) const
+  {
+    return
+      stage == GraspStage::HANDOFF_LIFT ||
+      stage == GraspStage::HANDOFF_ROTATE ||
+      stage == GraspStage::HANDOFF_PLACE ||
+      stage == GraspStage::HANDOFF_RELEASE;
+  }
+
+  void startHandoffSequence(const std::string & grasp_status)
+  {
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      eef_refinement_requested_ = false;
+    }
+    publishEefAutoInitEnable(false);
+    publishBaseHold(true);
+    publishStop();
+    publishBaseStop();
+    handoff_lift_controller_target_.reset();
+    handoff_place_controller_target_.reset();
+    stage_ = GraspStage::HANDOFF_LIFT;
+    handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    publishStatus(grasp_status + "; handoff lift started", true);
+  }
+
+  void updateHandoff()
+  {
+    switch (stage_) {
+      case GraspStage::HANDOFF_LIFT:
+        updateHandoffLift();
+        return;
+      case GraspStage::HANDOFF_ROTATE:
+        updateHandoffRotate();
+        return;
+      case GraspStage::HANDOFF_PLACE:
+        updateHandoffPlace();
+        return;
+      case GraspStage::HANDOFF_RELEASE:
+        updateHandoffRelease();
+        return;
+      default:
+        return;
+    }
+  }
+
+  std::array<double, 4> clampHandoffTarget(const std::array<double, 4> & positions) const
+  {
+    std::array<double, 4> clamped = positions;
+    clamped[0] = clampValue(clamped[0], joint_pregrasp_min_positions_[0], joint_pregrasp_max_positions_[0]);
+    clamped[1] = clampValue(clamped[1], joint_pregrasp_min_positions_[1], joint_pregrasp_max_positions_[1]);
+    clamped[3] = clampValue(clamped[3], joint_pregrasp_min_positions_[3], joint_pregrasp_max_positions_[3]);
+    return clamped;
+  }
+
+  void publishHandoffJointTrajectory(const std::array<double, 4> & controller_target)
+  {
+    const auto current = latestArmJointPositions();
+    if (!current) {
+      publishStatus("handoff waiting for joint states before joint trajectory");
+      return;
+    }
+
+    const auto target = clampHandoffTarget(controller_target);
+    const auto raw_target = jointNudgeRawTargetFromControllerTarget(*current, target);
+
+    trajectory_msgs::msg::JointTrajectory msg;
+    msg.header.stamp = now();
+    msg.joint_names.assign(arm_joint_names_.begin(), arm_joint_names_.end());
+    appendJointTrajectoryPoint(msg, raw_target, handoff_joint_move_duration_s_);
+    joint_trajectory_pub_->publish(msg);
+  }
+
+  void updateHandoffLift()
+  {
+    const auto stamp = now();
+    if (handoff_stage_start_stamp_.nanoseconds() == 0) {
+      const auto current = latestArmJointPositions();
+      if (!current) {
+        publishStatus("handoff lift waiting for joint states");
+        return;
+      }
+      std::array<double, 4> target = *current;
+      target[1] += handoff_lift_joint2_delta_rad_;
+      handoff_lift_controller_target_ = clampHandoffTarget(target);
+      publishHandoffJointTrajectory(*handoff_lift_controller_target_);
+      handoff_stage_start_stamp_ = stamp;
+      publishStatus(
+        "handoff lift: object grasped, lifting before 180deg turn; target=" +
+        formatJointArray(*handoff_lift_controller_target_), true);
+      return;
+    }
+
+    publishStop();
+    publishBaseStop();
+    if ((stamp - handoff_stage_start_stamp_).seconds() >=
+        handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
+      stage_ = GraspStage::HANDOFF_ROTATE;
+      handoff_stage_start_stamp_ = stamp;
+      publishStatus("handoff rotate: turning 180deg toward follower", true);
+    }
+  }
+
+  void updateHandoffRotate()
+  {
+    const auto stamp = now();
+    const double rotate_duration_s =
+      std::abs(handoff_rotate_angle_rad_) / handoff_rotate_angular_speed_rad_s_;
+    const double elapsed_s = (stamp - handoff_stage_start_stamp_).seconds();
+
+    geometry_msgs::msg::Twist cmd;
+    if (elapsed_s < rotate_duration_s) {
+      cmd.angular.z =
+        std::copysign(handoff_rotate_angular_speed_rad_s_, handoff_rotate_angle_rad_);
+      base_cmd_vel_pub_->publish(cmd);
+      publishStatus(
+        "handoff rotate: turning 180deg toward follower elapsed=" +
+        std::to_string(elapsed_s) + "/" + std::to_string(rotate_duration_s));
+      return;
+    }
+
+    publishBaseStop();
+    stage_ = GraspStage::HANDOFF_PLACE;
+    handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    publishStatus("handoff place: lowering object toward follower side", true);
+  }
+
+  void updateHandoffPlace()
+  {
+    const auto stamp = now();
+    if (handoff_stage_start_stamp_.nanoseconds() == 0) {
+      std::array<double, 4> target{};
+      if (handoff_lift_controller_target_) {
+        target = *handoff_lift_controller_target_;
+      } else {
+        const auto current = latestArmJointPositions();
+        if (!current) {
+          publishStatus("handoff place waiting for joint states");
+          return;
+        }
+        target = *current;
+      }
+      target[1] += handoff_place_joint2_delta_rad_;
+      handoff_place_controller_target_ = clampHandoffTarget(target);
+      publishHandoffJointTrajectory(*handoff_place_controller_target_);
+      handoff_stage_start_stamp_ = stamp;
+      publishStatus(
+        "handoff place: lowering object before release; target=" +
+        formatJointArray(*handoff_place_controller_target_), true);
+      return;
+    }
+
+    publishStop();
+    publishBaseStop();
+    if ((stamp - handoff_stage_start_stamp_).seconds() >=
+        handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
+      stage_ = GraspStage::HANDOFF_RELEASE;
+      handoff_stage_start_stamp_ = stamp;
+      sendGripperOpenForObject();
+      publishCargoEvent("placed", true);
+      publishStatus("handoff release: opening gripper on follower side", true);
+    }
+  }
+
+  void updateHandoffRelease()
+  {
+    publishStop();
+    publishBaseStop();
+    if ((now() - handoff_stage_start_stamp_).seconds() < handoff_release_settle_s_) {
+      publishStatus("handoff release: waiting for gripper open settle");
+      return;
+    }
+
+    done_ = true;
+    active_ = false;
+    publishBaseHold(false);
+    publishCargoEvent("loaded", true);
+    publishStatus("cargo_loaded: placed on follower side after 180deg turn", true);
   }
 
   bool closeAndCompleteWhenVisualReady(
@@ -3051,6 +3274,15 @@ private:
     twist_pub_->publish(stop);
   }
 
+  void publishBaseStop()
+  {
+    if (!base_cmd_vel_pub_) {
+      return;
+    }
+    geometry_msgs::msg::Twist stop;
+    base_cmd_vel_pub_->publish(stop);
+  }
+
   void publishEefAutoInitEnable(bool enabled)
   {
     if (!eef_auto_init_enable_pub_) {
@@ -3144,6 +3376,7 @@ private:
 	  std::string eef_auto_init_enable_topic_;
 	  std::string base_hold_topic_;
 	  std::string twist_topic_;
+	  std::string base_cmd_vel_topic_;
 	  std::string joint_state_topic_;
 	  std::string joint_trajectory_topic_;
 	  std::string start_topic_;
@@ -3257,6 +3490,14 @@ private:
   double front_bbox_close_area_ratio_{0.60};
   bool close_on_eef_bbox_shrink_{false};
   double eef_bbox_close_area_ratio_{0.60};
+  bool handoff_after_grasp_{false};
+  double handoff_lift_joint2_delta_rad_{0.25};
+  double handoff_place_joint2_delta_rad_{-0.20};
+  double handoff_joint_move_duration_s_{1.0};
+  double handoff_joint_settle_s_{0.4};
+  double handoff_rotate_angle_rad_{3.14159265358979323846};
+  double handoff_rotate_angular_speed_rad_s_{0.45};
+  double handoff_release_settle_s_{0.5};
   double triangulation_extend_x_m_{0.25};
   double triangulation_extend_y_m_{0.0};
   double triangulation_extend_z_m_{0.12};
@@ -3303,6 +3544,7 @@ private:
 	  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_sub_;
 	  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
 	  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_;
+	  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr base_cmd_vel_pub_;
 	  rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr joint_trajectory_pub_;
 	  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_event_pub_;
@@ -3357,6 +3599,9 @@ private:
   rclcpp::Time joint_pregrasp_last_publish_stamp_;
   rclcpp::Time eef_forward_last_joint_nudge_stamp_;
   rclcpp::Time eef_forward_start_stamp_;
+  rclcpp::Time handoff_stage_start_stamp_;
+  std::optional<std::array<double, 4>> handoff_lift_controller_target_;
+  std::optional<std::array<double, 4>> handoff_place_controller_target_;
   double eef_forward_start_x_m_{0.0};
 	};
 
