@@ -6,6 +6,7 @@
 #include <cstring>
 #include <future>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -208,6 +209,14 @@ private:
     bool using_stay_roll{false};
   };
 
+  struct VisualGraspState
+  {
+    bool front_fresh{false};
+    bool eef_fresh{false};
+    double front_age_s{std::numeric_limits<double>::infinity()};
+    double eef_age_s{std::numeric_limits<double>::infinity()};
+  };
+
   void readParameters()
   {
     bbox_topic_ = declare_parameter<std::string>("bbox_topic", "/target/tracked_bbox");
@@ -254,6 +263,8 @@ private:
     start_servo_on_start_ = declare_parameter<bool>("start_servo_on_start", true);
     open_gripper_on_start_ = declare_parameter<bool>("open_gripper_on_start", true);
     close_gripper_on_arrival_ = declare_parameter<bool>("close_gripper_on_arrival", true);
+    require_visual_grasp_confirmation_ =
+      declare_parameter<bool>("require_visual_grasp_confirmation", true);
     use_eef_refinement_ = declare_parameter<bool>("use_eef_refinement", true);
     wait_for_base_approach_ = declare_parameter<bool>("wait_for_base_approach", false);
     auto_init_eef_tracker_from_object_ =
@@ -269,6 +280,10 @@ private:
     max_linear_speed_ = declare_parameter<double>("max_linear_speed", 0.025);
     position_tolerance_m_ = declare_parameter<double>("position_tolerance_m", 0.035);
     close_after_stable_cycles_ = declare_parameter<int>("close_after_stable_cycles", 8);
+    grasp_completion_front_max_age_s_ =
+      declare_parameter<double>("grasp_completion_front_max_age_s", max_target_age_s_);
+    grasp_completion_eef_lost_timeout_s_ =
+      declare_parameter<double>("grasp_completion_eef_lost_timeout_s", max_target_age_s_);
     depth_roi_radius_px_ = declare_parameter<int>("depth_roi_radius_px", 5);
     depth_unit_scale_ = declare_parameter<double>("depth_unit_scale", 0.001);
     min_valid_depth_m_ = declare_parameter<double>("min_valid_depth_m", 0.12);
@@ -400,6 +415,10 @@ private:
     max_linear_speed_ = std::max(0.0, max_linear_speed_);
     position_tolerance_m_ = std::max(0.005, position_tolerance_m_);
     close_after_stable_cycles_ = std::max(1, close_after_stable_cycles_);
+    grasp_completion_front_max_age_s_ =
+      std::max(0.1, grasp_completion_front_max_age_s_);
+    grasp_completion_eef_lost_timeout_s_ =
+      std::max(0.1, grasp_completion_eef_lost_timeout_s_);
     depth_roi_radius_px_ = std::max(0, depth_roi_radius_px_);
     eef_refinement_switch_distance_m_ = std::max(0.01, eef_refinement_switch_distance_m_);
     eef_refinement_start_depth_m_ = std::max(min_valid_depth_m_, eef_refinement_start_depth_m_);
@@ -898,14 +917,9 @@ private:
       stable_cycles_ += 1;
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
-        if (close_gripper_on_arrival_ && !close_sent_) {
-          sendGripperGraspForObject();
-          close_sent_ = true;
-          publishCargoEvent("picked", true);
-        }
-        done_ = true;
-        active_ = false;
-        publishStatus("grasp target reached; width-aware gripper command sent", true);
+        closeAndCompleteWhenVisualReady(
+          "grasp target reached; width-aware gripper command sent",
+          "gripper close commanded; waiting for front-only visual grasp confirmation");
       } else {
         publishStatus("holding near target before closing");
       }
@@ -1172,6 +1186,13 @@ private:
     const geometry_msgs::msg::PointStamped & object_in_target,
     const geometry_msgs::msg::TransformStamped & eef_tf)
   {
+    if (continueAfterCloseUntilEefBboxLost(
+        eef_tf,
+        "eef camera refined grasp reached; width-aware gripper command sent"))
+    {
+      return;
+    }
+
     if (!prepareEefRefinement(object_in_target)) {
       return;
     }
@@ -1281,18 +1302,9 @@ private:
       stable_cycles_ += 1;
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
-        if (close_gripper_on_arrival_ && !close_sent_) {
-          sendGripperGraspForObject();
-          close_sent_ = true;
-          publishCargoEvent("picked", true);
-        }
-        done_ = true;
-        active_ = false;
-        {
-          std::lock_guard<std::mutex> lock(data_mutex_);
-          eef_refinement_requested_ = false;
-        }
-        publishStatus("eef fixed-pose forward advance complete; width-aware gripper command sent", true);
+        closeAndCompleteWhenVisualReady(
+          "eef fixed-pose forward advance complete; width-aware gripper command sent",
+          "gripper close commanded after EEF forward advance; waiting for front-only visual grasp confirmation");
       } else {
         std::ostringstream status;
         status << "eef forward advance complete; holding before closing"
@@ -1330,18 +1342,9 @@ private:
       stable_cycles_ += 1;
       publishStop();
       if (stable_cycles_ >= close_after_stable_cycles_) {
-        if (close_gripper_on_arrival_ && !close_sent_) {
-          sendGripperGraspForObject();
-          close_sent_ = true;
-          publishCargoEvent("picked", true);
-        }
-        done_ = true;
-        active_ = false;
-        {
-          std::lock_guard<std::mutex> lock(data_mutex_);
-          eef_refinement_requested_ = false;
-        }
-        publishStatus("eef camera refined grasp reached after fixed-pose forward advance; width-aware gripper command sent", true);
+        closeAndCompleteWhenVisualReady(
+          "eef camera refined grasp reached after fixed-pose forward advance; width-aware gripper command sent",
+          "gripper close commanded after EEF refinement; waiting for front-only visual grasp confirmation");
       } else {
         std::ostringstream hold_status;
         hold_status << "eef camera close-ready; holding before closing"
@@ -2527,6 +2530,110 @@ private:
     return std::max(0.0, scaled_width - gripper_grasp_compression_m_);
   }
 
+  VisualGraspState currentVisualGraspState()
+  {
+    VisualGraspState state;
+    const auto stamp = now();
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (latest_bbox_) {
+      state.front_age_s = (stamp - latest_bbox_->stamp).seconds();
+      state.front_fresh = state.front_age_s <= grasp_completion_front_max_age_s_;
+    }
+    if (latest_eef_bbox_) {
+      state.eef_age_s = (stamp - latest_eef_bbox_->stamp).seconds();
+      state.eef_fresh = state.eef_age_s <= grasp_completion_eef_lost_timeout_s_;
+    }
+    return state;
+  }
+
+  std::string visualGraspStateText(const VisualGraspState & state) const
+  {
+    std::ostringstream status;
+    status << "front_bbox=" << (state.front_fresh ? "fresh" : "missing")
+           << " age=" << state.front_age_s
+           << "s, eef_bbox=" << (state.eef_fresh ? "visible" : "lost")
+           << " age=" << state.eef_age_s << "s";
+    return status.str();
+  }
+
+  bool visualGraspConfirmed(const VisualGraspState & state) const
+  {
+    return state.front_fresh && !state.eef_fresh;
+  }
+
+  void completeGrasp(const std::string & status_text)
+  {
+    publishCargoEvent("picked", true);
+    done_ = true;
+    active_ = false;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      eef_refinement_requested_ = false;
+    }
+    publishEefAutoInitEnable(false);
+    publishBaseHold(false);
+    publishStatus(status_text, true);
+  }
+
+  bool closeAndCompleteWhenVisualReady(
+    const std::string & complete_status,
+    const std::string & waiting_status)
+  {
+    if (close_gripper_on_arrival_ && !close_sent_) {
+      sendGripperGraspForObject();
+      close_sent_ = true;
+    }
+
+    if (!require_visual_grasp_confirmation_) {
+      completeGrasp(complete_status);
+      return true;
+    }
+
+    const auto visual_state = currentVisualGraspState();
+    if (visualGraspConfirmed(visual_state)) {
+      completeGrasp(
+        complete_status +
+        "; visual confirmation: front bbox present, eef bbox lost");
+      return true;
+    }
+
+    publishStop();
+    publishStatus(waiting_status + ": " + visualGraspStateText(visual_state));
+    return false;
+  }
+
+  bool continueAfterCloseUntilEefBboxLost(
+    const geometry_msgs::msg::TransformStamped & eef_tf,
+    const std::string & complete_status)
+  {
+    if (!close_sent_ || !require_visual_grasp_confirmation_) {
+      return false;
+    }
+
+    const auto visual_state = currentVisualGraspState();
+    if (visualGraspConfirmed(visual_state)) {
+      completeGrasp(
+        complete_status +
+        "; visual confirmation: front bbox present, eef bbox lost");
+      return true;
+    }
+
+    if (visual_state.eef_fresh && eef_forward_after_align_ && eef_forward_speed_mps_ > 0.0) {
+      const RpyError rpy_error = computeEefRpyError(eef_tf);
+      publishEefForwardAdvanceCommand(rpy_error);
+      publishStatus(
+        "eef bbox still visible after gripper close; continuing fixed-pose forward advance: " +
+        visualGraspStateText(visual_state));
+      return true;
+    }
+
+    publishStop();
+    publishStatus(
+      "waiting for visual grasp confirmation after gripper close: " +
+      visualGraspStateText(visual_state));
+    return true;
+  }
+
   void sendGripperOpenForObject()
   {
     const auto target = makeGripperTarget(true);
@@ -2727,6 +2834,7 @@ private:
   bool start_servo_on_start_{true};
   bool open_gripper_on_start_{true};
   bool close_gripper_on_arrival_{true};
+  bool require_visual_grasp_confirmation_{true};
   bool use_eef_refinement_{true};
   bool wait_for_base_approach_{false};
   bool auto_init_eef_tracker_from_object_{true};
@@ -2740,6 +2848,8 @@ private:
   double max_linear_speed_{0.025};
   double position_tolerance_m_{0.035};
   int close_after_stable_cycles_{8};
+  double grasp_completion_front_max_age_s_{0.6};
+  double grasp_completion_eef_lost_timeout_s_{0.6};
   int depth_roi_radius_px_{5};
   double depth_unit_scale_{0.001};
   double min_valid_depth_m_{0.12};
