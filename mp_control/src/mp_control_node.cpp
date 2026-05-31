@@ -365,6 +365,16 @@ private:
     eef_forward_after_align_ = declare_parameter<bool>("eef_forward_after_align", true);
     eef_forward_distance_m_ = declare_parameter<double>("eef_forward_distance_m", 0.05);
     eef_forward_speed_mps_ = declare_parameter<double>("eef_forward_speed_mps", 0.012);
+    eef_forward_use_joint_nudge_ =
+      declare_parameter<bool>("eef_forward_use_joint_nudge", false);
+    eef_forward_joint2_delta_rad_ =
+      declare_parameter<double>("eef_forward_joint2_delta_rad", 0.025);
+    eef_forward_joint3_delta_rad_ =
+      declare_parameter<double>("eef_forward_joint3_delta_rad", -0.025);
+    eef_forward_joint_nudge_duration_s_ =
+      declare_parameter<double>("eef_forward_joint_nudge_duration_s", 0.45);
+    eef_forward_joint_nudge_period_s_ =
+      declare_parameter<double>("eef_forward_joint_nudge_period_s", 0.35);
     triangulation_extend_x_m_ = declare_parameter<double>("triangulation_extend_x_m", 0.25);
     triangulation_extend_y_m_ = declare_parameter<double>("triangulation_extend_y_m", 0.0);
     triangulation_extend_z_m_ = declare_parameter<double>("triangulation_extend_z_m", 0.12);
@@ -469,6 +479,10 @@ private:
     eef_refine_max_angular_speed_ = std::max(0.0, eef_refine_max_angular_speed_);
     eef_forward_distance_m_ = std::max(0.0, eef_forward_distance_m_);
     eef_forward_speed_mps_ = std::max(0.0, eef_forward_speed_mps_);
+    eef_forward_joint_nudge_duration_s_ =
+      std::max(0.1, eef_forward_joint_nudge_duration_s_);
+    eef_forward_joint_nudge_period_s_ =
+      std::max(0.05, eef_forward_joint_nudge_period_s_);
     triangulation_extend_tolerance_m_ = std::max(0.005, triangulation_extend_tolerance_m_);
     triangulation_extend_gain_ = std::max(0.0, triangulation_extend_gain_);
     triangulation_extend_max_speed_ = std::max(0.0, triangulation_extend_max_speed_);
@@ -650,6 +664,7 @@ private:
     joint_pregrasp_controller_target_.reset();
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     resetEefRefinementMotionState();
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
@@ -689,6 +704,7 @@ private:
     joint_pregrasp_controller_target_.reset();
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     resetEefRefinementMotionState();
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
@@ -1670,6 +1686,10 @@ private:
 
   void publishEefForwardAdvanceCommand(const RpyError & rpy_error)
   {
+    if (eef_forward_use_joint_nudge_ && publishEefForwardJointNudge()) {
+      return;
+    }
+
     geometry_msgs::msg::TwistStamped cmd;
     cmd.header.stamp = now();
     cmd.header.frame_id = target_frame_;
@@ -1678,6 +1698,47 @@ private:
     cmd.twist.linear.z = 0.0;
     applyEefRpyCorrection(rpy_error, cmd);
     twist_pub_->publish(cmd);
+  }
+
+  bool publishEefForwardJointNudge()
+  {
+    const auto stamp = now();
+    if (eef_forward_last_joint_nudge_stamp_.nanoseconds() != 0 &&
+        (stamp - eef_forward_last_joint_nudge_stamp_).seconds() <
+        eef_forward_joint_nudge_period_s_) {
+      return true;
+    }
+
+    const auto current = latestArmJointPositions();
+    if (!current) {
+      return false;
+    }
+
+    const double roll_proxy = (*current)[1] + (*current)[2] + (*current)[3];
+    std::array<double, 4> controller_target = *current;
+    controller_target[1] += eef_forward_joint2_delta_rad_;
+    controller_target[2] += eef_forward_joint3_delta_rad_;
+    if (joint_pregrasp_preserve_gripper_roll_) {
+      controller_target[3] = roll_proxy - controller_target[1] - controller_target[2];
+    }
+    controller_target = clampJointPregraspTarget(controller_target);
+    const auto raw_target =
+      jointPregraspRawTargetFromControllerTarget(*current, controller_target);
+
+    trajectory_msgs::msg::JointTrajectory msg;
+    msg.header.stamp = stamp;
+    msg.joint_names.assign(arm_joint_names_.begin(), arm_joint_names_.end());
+    appendJointTrajectoryPoint(msg, raw_target, eef_forward_joint_nudge_duration_s_);
+    joint_trajectory_pub_->publish(msg);
+    eef_forward_last_joint_nudge_stamp_ = stamp;
+
+    std::ostringstream status;
+    status << "eef forward joint nudge: current=" << formatJointArray(*current)
+           << " raw_target=" << formatJointArray(raw_target)
+           << " controller_target=" << formatJointArray(controller_target)
+           << " duration=" << eef_forward_joint_nudge_duration_s_;
+    publishStatus(status.str());
+    return true;
   }
 
   bool updateJointPregrasp()
@@ -2916,6 +2977,11 @@ private:
   bool eef_forward_after_align_{true};
   double eef_forward_distance_m_{0.05};
   double eef_forward_speed_mps_{0.012};
+  bool eef_forward_use_joint_nudge_{false};
+  double eef_forward_joint2_delta_rad_{0.025};
+  double eef_forward_joint3_delta_rad_{-0.025};
+  double eef_forward_joint_nudge_duration_s_{0.45};
+  double eef_forward_joint_nudge_period_s_{0.35};
   double triangulation_extend_x_m_{0.25};
   double triangulation_extend_y_m_{0.0};
   double triangulation_extend_z_m_{0.12};
@@ -3010,8 +3076,9 @@ private:
 	  int stable_cycles_{0};
 	  rclcpp::Time last_status_stamp_;
 	  rclcpp::Time last_eef_init_bbox_stamp_;
-	  rclcpp::Time joint_pregrasp_start_stamp_;
+  rclcpp::Time joint_pregrasp_start_stamp_;
   rclcpp::Time joint_pregrasp_last_publish_stamp_;
+  rclcpp::Time eef_forward_last_joint_nudge_stamp_;
   rclcpp::Time eef_forward_start_stamp_;
   double eef_forward_start_x_m_{0.0};
 	};
