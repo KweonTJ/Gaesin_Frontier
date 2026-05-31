@@ -58,8 +58,8 @@ KeyboardServo::KeyboardServo()
   servo_stop_client_ =
     nh_->create_client<std_srvs::srv::Trigger>("/servo_node/stop_servo");
 
-  // base_twist_pub_ =
-    // nh_->create_publisher<geometry_msgs::msg::Twist>(BASE_TWIST_TOPIC, ROS_QUEUE_SIZE);
+  base_twist_pub_ =
+    nh_->create_publisher<geometry_msgs::msg::Twist>(BASE_TWIST_TOPIC, ROS_QUEUE_SIZE);
   joint_pub_ = nh_->create_publisher<control_msgs::msg::JointJog>(ARM_JOINT_TOPIC, ROS_QUEUE_SIZE);
   client_ = rclcpp_action::create_client<control_msgs::action::GripperCommand>(
     nh_, "gripper_controller/gripper_cmd");
@@ -137,14 +137,14 @@ int KeyboardServo::keyLoop()
         cmd_vel_.angular.x = 0.0;
         cmd_vel_.angular.y = 0.0;
         cmd_vel_.angular.z =
-          std::min(cmd_vel_.angular.z + BASE_ANGULAR_VEL_STEP, BASE_ANGULAR_VEL_MAX);
+          std::max(cmd_vel_.angular.z - BASE_ANGULAR_VEL_STEP, -BASE_ANGULAR_VEL_MAX);
         RCLCPP_INFO_STREAM(nh_->get_logger(), "ANGULAR VEL : " << cmd_vel_.angular.z);
         break;
       case KEYCODE_L:
         cmd_vel_.angular.x = 0.0;
         cmd_vel_.angular.y = 0.0;
         cmd_vel_.angular.z =
-          std::max(cmd_vel_.angular.z - BASE_ANGULAR_VEL_STEP, -BASE_ANGULAR_VEL_MAX);
+          std::min(cmd_vel_.angular.z + BASE_ANGULAR_VEL_STEP, BASE_ANGULAR_VEL_MAX);
         RCLCPP_INFO_STREAM(nh_->get_logger(), "ANGULAR VEL : " << cmd_vel_.angular.z);
         break;
       case KEYCODE_SPACE:
@@ -305,7 +305,7 @@ void KeyboardServo::pub()
       publish_joint_ = false;
       RCLCPP_INFO_STREAM(nh_->get_logger(), "Joint PUB");
     }
-    // base_twist_pub_->publish(cmd_vel_);
+    base_twist_pub_->publish(cmd_vel_);
     rclcpp::sleep_for(std::chrono::milliseconds(10));
   }
 }
