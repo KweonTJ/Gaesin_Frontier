@@ -326,6 +326,12 @@ private:
 	      "pregrasp_ready_joint_positions", std::vector<double>{0.0, 0.65, -0.85, -1.20});
 	    joint_pregrasp_preserve_gripper_roll_ =
 	      declare_parameter<bool>("pregrasp_preserve_gripper_roll", true);
+	    pregrasp_roll_joint2_weight_ =
+	      declare_parameter<double>("pregrasp_roll_joint2_weight", 1.0);
+	    pregrasp_roll_joint3_weight_ =
+	      declare_parameter<double>("pregrasp_roll_joint3_weight", 1.0);
+	    pregrasp_roll_joint4_weight_ =
+	      declare_parameter<double>("pregrasp_roll_joint4_weight", 1.0);
 	    joint_pregrasp_reverse_joint3_delta_ =
 	      declare_parameter<bool>("pregrasp_reverse_joint3_delta", true);
 	    joint_pregrasp_hold_current_duration_s_ =
@@ -503,6 +509,9 @@ private:
       clampValue(eef_forward_joint3_first_duration_ratio_, 0.1, 0.9);
     if (std::abs(eef_forward_roll_joint4_weight_) < 1.0e-6) {
       eef_forward_roll_joint4_weight_ = 1.0;
+    }
+    if (std::abs(pregrasp_roll_joint4_weight_) < 1.0e-6) {
+      pregrasp_roll_joint4_weight_ = 1.0;
     }
     eef_forward_joint4_rpy_roll_gain_ = std::max(0.0, eef_forward_joint4_rpy_roll_gain_);
     eef_forward_joint4_rpy_roll_max_delta_rad_ =
@@ -1550,16 +1559,21 @@ private:
 
   double gripperRollProxyFromJoints(const std::array<double, 4> & joints) const
   {
-    // On the real leader arm, joint2 and joint4 define the gripper-side roll compensation.
-    // joint3 is the extension joint and must not cancel joint4 motion during forward nudges.
-    return joints[1] + joints[3];
+    return
+      pregrasp_roll_joint2_weight_ * joints[1] +
+      pregrasp_roll_joint3_weight_ * joints[2] +
+      pregrasp_roll_joint4_weight_ * joints[3];
   }
 
   double joint4ForPreservedGripperRoll(
     const std::array<double, 4> & reference,
     const std::array<double, 4> & target) const
   {
-    return gripperRollProxyFromJoints(reference) - target[1];
+    return (
+      gripperRollProxyFromJoints(reference) -
+      pregrasp_roll_joint2_weight_ * target[1] -
+      pregrasp_roll_joint3_weight_ * target[2]) /
+      pregrasp_roll_joint4_weight_;
   }
 
   double eefForwardGripperRollProxyFromJoints(const std::array<double, 4> & joints) const
@@ -1933,6 +1947,9 @@ private:
            << " controller_target=" << formatJointArray(controller_target)
            << " preserve_gripper_roll="
            << (joint_pregrasp_preserve_gripper_roll_ ? "true" : "false")
+           << " pregrasp_roll_weights=(" << pregrasp_roll_joint2_weight_ << ", "
+           << pregrasp_roll_joint3_weight_ << ", "
+           << pregrasp_roll_joint4_weight_ << ")"
            << " sync_steps=" << joint_pregrasp_sync_steps_
            << " joint3_reverse_delta="
            << (joint_pregrasp_reverse_joint3_delta_ ? "true" : "false");
@@ -3068,6 +3085,9 @@ private:
 	  std::array<std::string, 4> arm_joint_names_{{"joint1", "joint2", "joint3", "joint4"}};
 	  std::vector<double> joint_pregrasp_ready_positions_{0.0, 0.65, -0.85, -1.20};
 	  bool joint_pregrasp_preserve_gripper_roll_{true};
+  double pregrasp_roll_joint2_weight_{1.0};
+  double pregrasp_roll_joint3_weight_{1.0};
+  double pregrasp_roll_joint4_weight_{1.0};
 	  bool joint_pregrasp_reverse_joint3_delta_{true};
 	  double joint_pregrasp_hold_current_duration_s_{0.0};
 	  double joint_pregrasp_move_duration_s_{1.2};
