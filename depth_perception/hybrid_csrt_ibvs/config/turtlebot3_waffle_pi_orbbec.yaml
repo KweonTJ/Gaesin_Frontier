@@ -40,6 +40,10 @@ csrt_ibvs_node:
     reinit_min_iou: 0.10
     reinit_max_center_jump_ratio: 0.35
     enable_base_yaw: true
+    # Once the front depth is at the near reliable limit, do not keep yawing
+    # from small bbox-center errors. Close-range yaw makes the leader drift
+    # left/right during manipulator work and destabilizes the follower because
+    # /leader/cmd_vel relays that angular command.
     force_straight_approach: false
     loss_frame_limit: 20
     watchdog_timeout_s: 1.5
