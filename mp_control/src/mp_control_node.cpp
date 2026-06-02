@@ -256,6 +256,12 @@ private:
       declare_parameter<std::string>("eef_camera_frame_override", "eef_usb_camera_optical_frame");
     allow_eef_camera_info_fallback_ =
       declare_parameter<bool>("allow_eef_camera_info_fallback", true);
+    eef_refinement_prefer_eef_bbox_ =
+      declare_parameter<bool>("eef_refinement_prefer_eef_bbox", true);
+    eef_grasp_center_offset_u_px_ =
+      declare_parameter<double>("eef_grasp_center_offset_u_px", 0.0);
+    eef_grasp_center_offset_v_px_ =
+      declare_parameter<double>("eef_grasp_center_offset_v_px", 0.0);
     eef_camera_fallback_width_px_ =
       declare_parameter<int>("eef_camera_fallback_width_px", 640);
     eef_camera_fallback_height_px_ =
@@ -574,6 +580,12 @@ private:
     }
     if (!std::isfinite(eef_front_camera_offset_z_m_)) {
       eef_front_camera_offset_z_m_ = 0.0;
+    }
+    if (!std::isfinite(eef_grasp_center_offset_u_px_)) {
+      eef_grasp_center_offset_u_px_ = 0.0;
+    }
+    if (!std::isfinite(eef_grasp_center_offset_v_px_)) {
+      eef_grasp_center_offset_v_px_ = 0.0;
     }
     color_triangulation_base_stop_object_x_m_ =
       std::max(0.01, color_triangulation_base_stop_object_x_m_);
@@ -1377,6 +1389,11 @@ private:
 
     const double bbox_u = bbox.x + 0.5 * bbox.width;
     const double bbox_v = bbox.y + 0.5 * bbox.height;
+    const bool bbox_center_valid =
+      bbox.width > 0.0 && bbox.height > 0.0 &&
+      std::isfinite(bbox_u) && std::isfinite(bbox_v) &&
+      bbox_u >= 0.0 && bbox_u < static_cast<double>(info.width) &&
+      bbox_v >= 0.0 && bbox_v < static_cast<double>(info.height);
     const bool projected_object_range_valid =
       std::isfinite(object_in_eef_camera.point.z) &&
       object_in_eef_camera.point.z > 0.0;
@@ -1390,10 +1407,15 @@ private:
       std::isfinite(projected_u) && std::isfinite(projected_v) &&
       projected_u >= 0.0 && projected_u < static_cast<double>(info.width) &&
       projected_v >= 0.0 && projected_v < static_cast<double>(info.height);
-    const double u = projected_center_valid ? projected_u : bbox_u;
-    const double v = projected_center_valid ? projected_v : bbox_v;
-    const double err_u_px = u - info.cx;
-    const double err_v_px = v - info.cy;
+    const bool use_bbox_center =
+      bbox_center_valid && (eef_refinement_prefer_eef_bbox_ || !projected_center_valid);
+    const bool use_projected_center = !use_bbox_center && projected_center_valid;
+    const double u = use_bbox_center ? bbox_u : (use_projected_center ? projected_u : bbox_u);
+    const double v = use_bbox_center ? bbox_v : (use_projected_center ? projected_v : bbox_v);
+    const double target_u = info.cx + eef_grasp_center_offset_u_px_;
+    const double target_v = info.cy + eef_grasp_center_offset_v_px_;
+    const double err_u_px = u - target_u;
+    const double err_v_px = v - target_v;
     const double z_m = projected_center_valid ?
       clampValue(
         object_in_eef_camera.point.z,
@@ -1448,6 +1470,9 @@ private:
         std::ostringstream status;
         status << "eef aligned; advancing forward before grasp: advanced_x="
                << advanced_x << "/" << eef_forward_distance_m_
+               << " pixel_err=(" << err_u_px << ", " << err_v_px << ")"
+               << " feature_source=" << (use_bbox_center ? "eef_bbox" : "front_projection")
+               << " target_center=(" << target_u << ", " << target_v << ")"
                << " front_bbox_area_ratio=" << front_area_ratio.value_or(-1.0)
                << " front_close_ratio_threshold=" << front_bbox_close_area_ratio_
                << " eef_bbox_area_ratio=" << eef_area_ratio.value_or(-1.0)
@@ -1494,6 +1519,9 @@ private:
         status << "eef pixel+rpy aligned; starting fixed-pose forward advance before grasp"
                << " distance=" << eef_forward_distance_m_
                << " speed=" << eef_forward_speed_mps_
+               << " pixel_err=(" << err_u_px << ", " << err_v_px << ")"
+               << " feature_source=" << (use_bbox_center ? "eef_bbox" : "front_projection")
+               << " target_center=(" << target_u << ", " << target_v << ")"
                << " front_bbox_start_area=" << front_bbox_area_at_eef_forward_start_.value_or(-1.0)
                << " eef_bbox_start_area=" << eef_bbox_area_at_eef_forward_start_.value_or(-1.0)
                << " front_close_area_ratio=" << front_bbox_close_area_ratio_
@@ -1568,7 +1596,8 @@ private:
     std::ostringstream status;
     status << "eef refine pixel_err=(" << err_u_px << ", " << err_v_px << ")"
            << " feature_err=(" << (bbox_u - u) << ", " << (bbox_v - v) << ")"
-           << " feature_source=" << (projected_center_valid ? "front_projection" : "eef_bbox")
+           << " feature_source=" << (use_bbox_center ? "eef_bbox" : "front_projection")
+           << " target_center=(" << target_u << ", " << target_v << ")"
            << " range_cmd=disabled"
            << " close_tol_px=" << close_tolerance_px
            << " forward_tol_px=" << forward_start_tolerance_px
@@ -3438,6 +3467,9 @@ private:
   bool wait_for_base_approach_{false};
   bool auto_init_eef_tracker_from_object_{true};
 	  bool allow_eef_camera_info_fallback_{true};
+  bool eef_refinement_prefer_eef_bbox_{true};
+  double eef_grasp_center_offset_u_px_{0.0};
+  double eef_grasp_center_offset_v_px_{0.0};
 	  bool use_depthless_triangulation_{false};
 	  bool use_color_triangulation_after_min_depth_{false};
 	  bool use_joint_pregrasp_{true};
