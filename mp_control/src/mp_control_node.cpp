@@ -286,7 +286,17 @@ private:
       declare_parameter<bool>("use_depthless_triangulation", false);
 	    use_color_triangulation_after_min_depth_ =
 	      declare_parameter<bool>("use_color_triangulation_after_min_depth", false);
-	    use_joint_pregrasp_ = declare_parameter<bool>("use_joint_pregrasp", true);
+    use_joint_pregrasp_ = declare_parameter<bool>("use_joint_pregrasp", true);
+    require_front_center_for_eef_ =
+      declare_parameter<bool>("require_front_center_for_eef", false);
+    front_center_tolerance_px_ =
+      declare_parameter<double>("front_center_tolerance_px", 24.0);
+    front_center_angular_gain_ =
+      declare_parameter<double>("front_center_angular_gain", 0.8);
+    front_center_max_angular_speed_ =
+      declare_parameter<double>("front_center_max_angular_speed", 0.18);
+    front_center_angular_sign_ =
+      declare_parameter<double>("front_center_angular_sign", -1.0);
 	    command_rate_hz_ = declare_parameter<double>("command_rate_hz", 20.0);
     max_target_age_s_ = declare_parameter<double>("max_target_age_s", 0.6);
     linear_gain_ = declare_parameter<double>("linear_gain", 0.9);
@@ -502,6 +512,10 @@ private:
     eef_refinement_start_object_x_m_ = std::max(0.01, eef_refinement_start_object_x_m_);
     arm_start_max_error_m_ = std::max(0.05, arm_start_max_error_m_);
     arm_start_max_object_x_m_ = std::max(0.05, arm_start_max_object_x_m_);
+    front_center_tolerance_px_ = std::max(1.0, front_center_tolerance_px_);
+    front_center_angular_gain_ = std::max(0.0, front_center_angular_gain_);
+    front_center_max_angular_speed_ = std::max(0.0, front_center_max_angular_speed_);
+    front_center_angular_sign_ = front_center_angular_sign_ < 0.0 ? -1.0 : 1.0;
     object_height_m_ = std::max(0.01, object_height_m_);
     eef_init_bbox_min_size_px_ = std::max(2.0, eef_init_bbox_min_size_px_);
     eef_init_bbox_max_size_px_ = std::max(eef_init_bbox_min_size_px_, eef_init_bbox_max_size_px_);
@@ -868,6 +882,9 @@ private:
           ((front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_ ||
           isFrontBboxRangeCloseForPregrasp());
         if (front_size_close_ready) {
+          if (!ensureFrontCenteredBeforeEef()) {
+            return;
+          }
           maybe_object = front_size_object;
           using_latched_depth_for_pregrasp = true;
           object_block_reason.clear();
@@ -894,6 +911,9 @@ private:
           ((front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_ ||
           isFrontBboxRangeCloseForPregrasp());
         if (color_goal_x > color_triangulation_base_stop_object_x_m_ && front_size_close_ready) {
+          if (!ensureFrontCenteredBeforeEef()) {
+            return;
+          }
           maybe_object = front_size_object;
           using_latched_depth_for_pregrasp = true;
           object_block_reason.clear();
@@ -993,6 +1013,9 @@ private:
       (!use_color_triangulation_after_min_depth_ || object_x_ready_for_eef) &&
       eef_candidate;
 	    if (use_eef_now) {
+	      if (!ensureFrontCenteredBeforeEef()) {
+	        return;
+	      }
 	      publishBaseHold(true);
 	      const bool joint_pregrasp_ready =
 	        !use_joint_pregrasp_ || updateJointPregrasp();
@@ -1145,6 +1168,63 @@ private:
 
     const auto range_m = estimateRangeFromBboxSize(bbox, info);
     return range_m && *range_m <= color_triangulation_base_stop_object_x_m_;
+  }
+
+  bool ensureFrontCenteredBeforeEef()
+  {
+    if (!require_front_center_for_eef_) {
+      return true;
+    }
+
+    Bbox bbox;
+    CameraInfo info;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (!latest_bbox_ || !latest_camera_info_) {
+        publishBaseHold(false);
+        publishBaseStop();
+        publishStatus("waiting for front bbox/camera_info before EEF pregrasp centering");
+        return false;
+      }
+      bbox = *latest_bbox_;
+      info = *latest_camera_info_;
+    }
+
+    if ((now() - bbox.stamp).seconds() > max_target_age_s_) {
+      publishBaseHold(false);
+      publishBaseStop();
+      publishStatus("waiting for fresh front bbox before EEF pregrasp centering");
+      return false;
+    }
+
+    const double image_width = std::max(1.0, static_cast<double>(info.width));
+    const double target_u = info.cx;
+    const double bbox_u = bbox.x + 0.5 * bbox.width;
+    const double err_u_px = bbox_u - target_u;
+    if (std::abs(err_u_px) <= front_center_tolerance_px_) {
+      publishBaseStop();
+      return true;
+    }
+
+    publishBaseHold(true);
+    publishStop();
+
+    geometry_msgs::msg::Twist cmd;
+    const double normalized_error = err_u_px / image_width;
+    cmd.angular.z = clampValue(
+      front_center_angular_sign_ * front_center_angular_gain_ * normalized_error,
+      -front_center_max_angular_speed_,
+      front_center_max_angular_speed_);
+    base_cmd_vel_pub_->publish(cmd);
+
+    std::ostringstream status;
+    status << "front bbox centering before EEF pregrasp: pixel_err_u=" << err_u_px
+           << " tolerance=" << front_center_tolerance_px_
+           << " bbox_center_u=" << bbox_u
+           << " target_u=" << target_u
+           << " angular_z=" << cmd.angular.z;
+    publishStatus(status.str());
+    return false;
   }
 
   bool prepareEefColorTriangulation(
@@ -3473,6 +3553,11 @@ private:
 	  bool use_depthless_triangulation_{false};
 	  bool use_color_triangulation_after_min_depth_{false};
 	  bool use_joint_pregrasp_{true};
+  bool require_front_center_for_eef_{false};
+  double front_center_tolerance_px_{24.0};
+  double front_center_angular_gain_{0.8};
+  double front_center_max_angular_speed_{0.18};
+  double front_center_angular_sign_{-1.0};
 	  double command_rate_hz_{20.0};
   double max_target_age_s_{0.6};
   double linear_gain_{0.9};

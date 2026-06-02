@@ -54,8 +54,13 @@ pregrasp_republish_period_s: 1.0
 object_pregrasp_standoff_m: 0.06
 use_eef_rpy_refinement: true
 eef_refinement_prefer_eef_bbox: true
-eef_grasp_center_offset_u_px: 0.0
-eef_grasp_center_offset_v_px: 0.0
+eef_grasp_center_offset_u_px: -90.0
+eef_grasp_center_offset_v_px: 45.0
+require_front_center_for_eef: true
+front_center_tolerance_px: 20.0
+front_center_angular_gain: 0.9
+front_center_max_angular_speed: 0.16
+front_center_angular_sign: -1.0
 eef_hold_current_rpy: true
 eef_hold_stay_roll: true
 eef_forward_after_align: true
@@ -98,6 +103,7 @@ grasp_completion_eef_lost_timeout_s: 0.8
 - `0.47 m`: 이 거리부터 전면 depth를 새 물체 거리 추정에 신뢰하지 않는다.
 - `0.08 / 0.40`: 전면 bbox가 이미지 면적 8% 이상이거나 높이 40% 이상이면 depth 대기를 끝내고 근접 RGB/EEF handoff 경로로 넘어간다.
 - `0.20 m`: 컬러 삼각 측량 기반 베이스 접근 목표 거리다. 이 거리 이후 팔 파지 단계로 넘어간다. 실제 전면 카메라는 `base_link`보다 앞에 있으므로, `base_link` 변환 x가 20cm를 넘더라도 전면 bbox 크기 기반 camera-range가 20cm 이하이면 close-range로 보고 팔 pregrasp를 시작한다.
+- `require_front_center_for_eef`: 팔 pregrasp로 넘어가기 전에 전면 카메라 bbox 중심을 다시 검사한다. 베이스 회전 정렬은 EEF 카메라를 쓰지 않는다. EEF 카메라는 렌즈 왜곡과 장착 위치 영향이 커서 팔 끝단 보정 전용으로만 사용한다. 물체 중심이 전면 카메라 중심에서 `front_center_tolerance_px` 이상 벗어나면 `/target/base_hold`를 켜서 외부 tracker를 막고, `mp_control`이 직접 `/cmd_vel.angular.z`를 발행해 리더를 제자리 회전시킨다. 실제 리더는 물체가 이미지 오른쪽에 있을 때 ROS 기준 음수 yaw가 필요하므로 `front_center_angular_sign: -1.0`을 사용한다. 컬러 삼각 측량이 불안정해서 전면 bbox 크기 기반 close-range fallback을 쓰는 경우에도 이 정렬을 먼저 통과해야 팔 pregrasp로 넘어간다.
 - `require_visual_grasp_confirmation`: 그리퍼 close 명령 직후 바로 파지 완료로 보지 않는다. 전면 bbox는 계속 보이고, EEF bbox는 사라져야 `/cargo/events`에 `picked`를 발행한다.
 - `grasp_completion_front_max_age_s`: 파지 완료 판정에 사용할 전면 bbox freshness 한계다.
 - `grasp_completion_eef_lost_timeout_s`: 이 시간 동안 EEF bbox가 새로 들어오지 않으면 EEF에서 물체가 사라진 것으로 본다.
@@ -179,12 +185,12 @@ EEF 보정은 픽셀 정렬과 stay-roll/current-pitch-yaw 유지를 같이 쓴�
 
 ```yaml
 eef_refinement_prefer_eef_bbox: true
-eef_grasp_center_offset_u_px: 0.0
-eef_grasp_center_offset_v_px: 0.0
+eef_grasp_center_offset_u_px: -90.0
+eef_grasp_center_offset_v_px: 45.0
 eef_close_tolerance_px: 35.0
 ```
 
-실제 리더의 최종 EEF 보정은 EEF 카메라 YOLO bbox 중심을 우선 사용한다. 전면 카메라 투영점은 EEF bbox가 없거나 유효하지 않을 때만 fallback으로 사용한다. 전면-EEF extrinsic/projection 오차가 조금만 있어도 그리퍼 안쪽이 아니라 옆으로 정렬되는 문제가 생길 수 있기 때문이다. 만약 EEF 화면에서는 물체가 정확히 중앙인데 실제 그리퍼 안쪽 중심과 계속 어긋나면 `eef_grasp_center_offset_u_px`, `eef_grasp_center_offset_v_px`만 작게 조정한다.
+실제 리더의 최종 EEF 보정은 EEF 카메라 YOLO bbox 중심을 우선 사용한다. 전면 카메라 투영점은 EEF bbox가 없거나 유효하지 않을 때만 fallback으로 사용한다. 전면-EEF extrinsic/projection 오차가 조금만 있어도 그리퍼 안쪽이 아니라 옆으로 정렬되는 문제가 생길 수 있기 때문이다. 최근 실제 로그에서는 EEF bbox 중심이 약 `(85, 159)`에 안정적으로 있는데, 보정 전 목표 중심은 캘리브레이션 광학 중심 `(178, 114)`라서 `pixel_err`가 `(-93, 44)` 근처에 계속 머물렀다. 이 상태에서는 final forward 조건 `forward_tol_px=35`를 만족하지 못하고, Servo도 singularity/collision 감속으로 오차를 줄이지 못했다. 따라서 실제 그리퍼 중심을 기준으로 `eef_grasp_center_offset_u_px: -90.0`, `eef_grasp_center_offset_v_px: 45.0`을 적용한다.
 
 `eef_close_tolerance_px`는 설정된 EEF 카메라 해상도를 기준으로 스케일된다. 따라서 320x240 EEF 카메라와 640x480 전면 카메라의 픽셀 오차를 같은 기준으로 보지 않는다. 실제 로그에서 EEF bbox 중심이 약 `30-40 px` 벗어난 상태에서도 전진 단계로 넘어가 그리퍼 안쪽 중심을 놓치는 문제가 확인되어, 현재 실제 리더는 `35 px`를 close-ready 기준으로 사용한다. final forward 시작은 `eef_forward_start_tolerance_px: 25.0`으로 더 줄여, EEF bbox가 실제 중앙에 가까워진 뒤에만 추가 전진한다.
 
