@@ -850,7 +850,8 @@ private:
       if (!maybe_color_object) {
         const bool front_size_close_ready =
           front_size_object &&
-          (front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_;
+          ((front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_ ||
+          isFrontBboxRangeCloseForPregrasp());
         if (front_size_close_ready) {
           maybe_object = front_size_object;
           using_latched_depth_for_pregrasp = true;
@@ -875,7 +876,8 @@ private:
         const double color_goal_x = maybe_color_object->point.x + grasp_offset_x_;
         const bool front_size_close_ready =
           front_size_object &&
-          (front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_;
+          ((front_size_object->point.x + grasp_offset_x_) <= color_triangulation_base_stop_object_x_m_ ||
+          isFrontBboxRangeCloseForPregrasp());
         if (color_goal_x > color_triangulation_base_stop_object_x_m_ && front_size_close_ready) {
           maybe_object = front_size_object;
           using_latched_depth_for_pregrasp = true;
@@ -1106,6 +1108,28 @@ private:
         "front bbox size object TF transform failed: %s", ex.what());
       return std::nullopt;
     }
+  }
+
+  bool isFrontBboxRangeCloseForPregrasp()
+  {
+    Bbox bbox;
+    CameraInfo info;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (!latest_bbox_ || !latest_camera_info_) {
+        return false;
+      }
+      bbox = *latest_bbox_;
+      info = *latest_camera_info_;
+    }
+
+    if ((now() - bbox.stamp).seconds() > max_target_age_s_ ||
+        !shouldHandoffByBboxSize(bbox, info)) {
+      return false;
+    }
+
+    const auto range_m = estimateRangeFromBboxSize(bbox, info);
+    return range_m && *range_m <= color_triangulation_base_stop_object_x_m_;
   }
 
   bool prepareEefColorTriangulation(
