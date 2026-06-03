@@ -405,6 +405,8 @@ private:
       declare_parameter<double>("eef_forward_joint4_rpy_roll_max_delta_rad", 0.04);
     eef_forward_joint4_ground_parallel_limit_rad_ =
       declare_parameter<double>("eef_forward_joint4_ground_parallel_limit_rad", -1.05);
+    eef_forward_joint4_ground_limit_tolerance_rad_ =
+      declare_parameter<double>("eef_forward_joint4_ground_limit_tolerance_rad", 0.01);
     eef_forward_joint4_down_positive_ =
       declare_parameter<bool>("eef_forward_joint4_down_positive", true);
     gripper_down_joint4_offset_rad_ =
@@ -417,6 +419,8 @@ private:
       declare_parameter<bool>("close_on_eef_bbox_shrink", false);
     eef_bbox_close_area_ratio_ =
       declare_parameter<double>("eef_bbox_close_area_ratio", 0.60);
+    eef_forward_min_advance_before_close_m_ =
+      declare_parameter<double>("eef_forward_min_advance_before_close_m", 0.0);
     handoff_after_grasp_ = declare_parameter<bool>("handoff_after_grasp", false);
     handoff_lift_joint2_delta_rad_ =
       declare_parameter<double>("handoff_lift_joint2_delta_rad", 0.25);
@@ -561,10 +565,14 @@ private:
       eef_forward_joint4_ground_parallel_limit_rad_,
       joint_pregrasp_min_positions_[3],
       joint_pregrasp_max_positions_[3]);
+    eef_forward_joint4_ground_limit_tolerance_rad_ =
+      clampValue(eef_forward_joint4_ground_limit_tolerance_rad_, 0.0, 0.10);
     front_bbox_close_area_ratio_ =
       clampValue(front_bbox_close_area_ratio_, 0.05, 1.0);
     eef_bbox_close_area_ratio_ =
       clampValue(eef_bbox_close_area_ratio_, 0.05, 1.0);
+    eef_forward_min_advance_before_close_m_ =
+      clampValue(eef_forward_min_advance_before_close_m_, 0.0, eef_forward_distance_m_);
     handoff_joint_move_duration_s_ = std::max(0.1, handoff_joint_move_duration_s_);
     handoff_joint_settle_s_ = std::max(0.0, handoff_joint_settle_s_);
     handoff_rotate_angular_speed_rad_s_ =
@@ -1508,7 +1516,10 @@ private:
         0.0, eef_tf.transform.translation.x - eef_forward_start_x_m_);
       const auto front_area_ratio = frontBboxAreaRatioFromForwardStart();
       const auto eef_area_ratio = eefBboxAreaRatioFromForwardStart();
-      if (shouldCloseOnFrontBboxShrink() || shouldCloseOnEefBboxShrink()) {
+      const bool advanced_enough_for_visual_close =
+        advanced_x >= eef_forward_min_advance_before_close_m_;
+      if (advanced_enough_for_visual_close &&
+          (shouldCloseOnFrontBboxShrink() || shouldCloseOnEefBboxShrink())) {
         stable_cycles_ += 1;
         publishStop();
         if (stable_cycles_ >= close_after_stable_cycles_) {
@@ -1521,7 +1532,9 @@ private:
                  << " front_ratio=" << front_area_ratio.value_or(-1.0)
                  << " front_threshold=" << front_bbox_close_area_ratio_
                  << " eef_ratio=" << eef_area_ratio.value_or(-1.0)
-                 << " eef_threshold=" << eef_bbox_close_area_ratio_;
+                 << " eef_threshold=" << eef_bbox_close_area_ratio_
+                 << " advanced_x=" << advanced_x
+                 << " min_close_advance=" << eef_forward_min_advance_before_close_m_;
           publishStatus(status.str());
         }
         return;
@@ -1535,6 +1548,9 @@ private:
                << " front_close_ratio_threshold=" << front_bbox_close_area_ratio_
                << " eef_bbox_area_ratio=" << eef_area_ratio.value_or(-1.0)
                << " eef_close_ratio_threshold=" << eef_bbox_close_area_ratio_
+               << " min_close_advance=" << eef_forward_min_advance_before_close_m_
+               << " advanced_enough_for_visual_close="
+               << (advanced_enough_for_visual_close ? "true" : "false")
                << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
                << ", " << rpy_error.yaw << ")"
                << " roll_ref=" << rpyReferenceMode(rpy_error)
@@ -2021,24 +2037,24 @@ private:
     controller_target[3] += joint4_roll_feedback;
     controller_target[3] += gripper_down_joint4_offset_rad_;
     const double unclamped_joint4_target = controller_target[3];
-    const bool joint4_ground_limit_active =
+    const bool joint4_target_past_ground_limit =
       eef_forward_joint4_down_positive_ ?
-      ((*current)[3] >= eef_forward_joint4_ground_parallel_limit_rad_ ||
-      controller_target[3] > eef_forward_joint4_ground_parallel_limit_rad_) :
-      ((*current)[3] <= eef_forward_joint4_ground_parallel_limit_rad_ ||
-      controller_target[3] < eef_forward_joint4_ground_parallel_limit_rad_);
-    if (joint4_ground_limit_active) {
-      if (eef_forward_joint4_down_positive_) {
-        controller_target[3] = std::min(
-          std::max((*current)[3], eef_forward_joint4_ground_parallel_limit_rad_),
-          controller_target[3]);
-        controller_target[3] = std::min(controller_target[3], eef_forward_joint4_ground_parallel_limit_rad_);
-      } else {
-        controller_target[3] = std::max(
-          std::min((*current)[3], eef_forward_joint4_ground_parallel_limit_rad_),
-          controller_target[3]);
-        controller_target[3] = std::max(controller_target[3], eef_forward_joint4_ground_parallel_limit_rad_);
-      }
+      controller_target[3] > eef_forward_joint4_ground_parallel_limit_rad_ :
+      controller_target[3] < eef_forward_joint4_ground_parallel_limit_rad_;
+    const bool joint4_near_or_past_ground_limit =
+      eef_forward_joint4_down_positive_ ?
+      (*current)[3] >=
+      eef_forward_joint4_ground_parallel_limit_rad_ -
+      eef_forward_joint4_ground_limit_tolerance_rad_ :
+      (*current)[3] <=
+      eef_forward_joint4_ground_parallel_limit_rad_ +
+      eef_forward_joint4_ground_limit_tolerance_rad_;
+    const bool joint4_ground_limit_active =
+      joint4_target_past_ground_limit || joint4_near_or_past_ground_limit;
+    if (joint4_target_past_ground_limit) {
+      controller_target[3] = joint4_near_or_past_ground_limit ?
+        (*current)[3] :
+        eef_forward_joint4_ground_parallel_limit_rad_;
     }
     controller_target[0] =
       clampValue(controller_target[0], joint_pregrasp_min_positions_[0], joint_pregrasp_max_positions_[0]);
@@ -2075,7 +2091,10 @@ private:
            << " joint4_roll_feedback=" << joint4_roll_feedback
            << " joint4_down_offset=" << gripper_down_joint4_offset_rad_
            << " joint4_ground_parallel_limit=" << eef_forward_joint4_ground_parallel_limit_rad_
+           << " joint4_ground_limit_tolerance=" << eef_forward_joint4_ground_limit_tolerance_rad_
            << " joint4_ground_limit_active=" << (joint4_ground_limit_active ? "true" : "false")
+           << " joint4_target_past_ground_limit="
+           << (joint4_target_past_ground_limit ? "true" : "false")
            << " joint4_unclamped_target=" << unclamped_joint4_target
            << " rpy_roll_err=" << rpy_error.roll
            << " duration=" << eef_forward_joint_nudge_duration_s_;
@@ -3651,12 +3670,14 @@ private:
   double eef_forward_joint4_rpy_roll_gain_{0.6};
   double eef_forward_joint4_rpy_roll_max_delta_rad_{0.04};
   double eef_forward_joint4_ground_parallel_limit_rad_{-1.05};
+  double eef_forward_joint4_ground_limit_tolerance_rad_{0.01};
   bool eef_forward_joint4_down_positive_{true};
   double gripper_down_joint4_offset_rad_{0.0};
   bool close_on_front_bbox_shrink_{false};
   double front_bbox_close_area_ratio_{0.60};
   bool close_on_eef_bbox_shrink_{false};
   double eef_bbox_close_area_ratio_{0.60};
+  double eef_forward_min_advance_before_close_m_{0.0};
   bool handoff_after_grasp_{false};
   double handoff_lift_joint2_delta_rad_{0.25};
   double handoff_place_joint2_delta_rad_{-0.20};
