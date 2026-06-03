@@ -346,6 +346,12 @@ private:
 	      declare_parameter<double>("pregrasp_hold_current_duration_s", 0.0);
 	    joint_pregrasp_move_duration_s_ =
 	      declare_parameter<double>("pregrasp_move_duration_s", 1.2);
+	    joint_pregrasp_joint3_lead_enabled_ =
+	      declare_parameter<bool>("pregrasp_joint3_lead_enabled", false);
+	    joint_pregrasp_joint3_lead_duration_ratio_ =
+	      declare_parameter<double>("pregrasp_joint3_lead_duration_ratio", 0.45);
+	    joint_pregrasp_joint3_lead_fraction_ =
+	      declare_parameter<double>("pregrasp_joint3_lead_fraction", 1.0);
 	    joint_pregrasp_sync_steps_ =
 	      declare_parameter<int>("pregrasp_sync_steps", 1);
 	    joint_pregrasp_settle_s_ =
@@ -531,6 +537,10 @@ private:
 	    joint_pregrasp_hold_current_duration_s_ =
 	      std::max(0.0, joint_pregrasp_hold_current_duration_s_);
 	    joint_pregrasp_move_duration_s_ = std::max(0.2, joint_pregrasp_move_duration_s_);
+	    joint_pregrasp_joint3_lead_duration_ratio_ =
+	      clampValue(joint_pregrasp_joint3_lead_duration_ratio_, 0.1, 0.8);
+	    joint_pregrasp_joint3_lead_fraction_ =
+	      clampValue(joint_pregrasp_joint3_lead_fraction_, 0.1, 1.0);
 	    joint_pregrasp_sync_steps_ = std::max(1, joint_pregrasp_sync_steps_);
 	    joint_pregrasp_settle_s_ = std::max(0.0, joint_pregrasp_settle_s_);
 	    joint_pregrasp_tolerance_rad_ = std::max(0.001, joint_pregrasp_tolerance_rad_);
@@ -1869,6 +1879,19 @@ private:
       appendJointTrajectoryPoint(msg, clampJointPregraspTarget(current), trajectory_time_s);
     }
 
+    const bool use_joint3_lead =
+      joint_pregrasp_joint3_lead_enabled_ &&
+      std::abs(target[2] - current[2]) > joint_pregrasp_tolerance_rad_;
+    if (use_joint3_lead) {
+      std::array<double, 4> joint3_lead = current;
+      joint3_lead[2] = current[2] +
+        (target[2] - current[2]) * joint_pregrasp_joint3_lead_fraction_;
+      appendJointTrajectoryPoint(
+        msg, clampJointPregraspTarget(joint3_lead),
+        trajectory_time_s +
+        joint_pregrasp_move_duration_s_ * joint_pregrasp_joint3_lead_duration_ratio_);
+    }
+
     const int sync_steps = std::max(1, joint_pregrasp_sync_steps_);
     for (int step = 1; step <= sync_steps; ++step) {
       const double ratio = static_cast<double>(step) / static_cast<double>(sync_steps);
@@ -2199,6 +2222,10 @@ private:
            << pregrasp_roll_joint4_weight_ << ")"
            << " joint4_down_offset=" << gripper_down_joint4_offset_rad_
            << " sync_steps=" << joint_pregrasp_sync_steps_
+           << " joint3_lead_enabled="
+           << (joint_pregrasp_joint3_lead_enabled_ ? "true" : "false")
+           << " joint3_lead_duration_ratio=" << joint_pregrasp_joint3_lead_duration_ratio_
+           << " joint3_lead_fraction=" << joint_pregrasp_joint3_lead_fraction_
            << " joint3_reverse_delta="
            << (joint_pregrasp_reverse_joint3_delta_ ? "true" : "false");
     publishStatus(status.str(), true);
@@ -3651,6 +3678,9 @@ private:
 	  bool joint_pregrasp_reverse_joint3_delta_{true};
 	  double joint_pregrasp_hold_current_duration_s_{0.0};
 	  double joint_pregrasp_move_duration_s_{1.2};
+	  bool joint_pregrasp_joint3_lead_enabled_{false};
+	  double joint_pregrasp_joint3_lead_duration_ratio_{0.45};
+	  double joint_pregrasp_joint3_lead_fraction_{1.0};
 	  int joint_pregrasp_sync_steps_{1};
 	  double joint_pregrasp_settle_s_{0.5};
 	  double joint_pregrasp_tolerance_rad_{0.04};
