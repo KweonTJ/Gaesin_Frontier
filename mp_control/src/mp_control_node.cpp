@@ -752,6 +752,7 @@ private:
     handoff_place_controller_target_.reset();
     resetEefRefinementMotionState();
     eef_refinement_object_in_target_.reset();
+    eef_refinement_use_bbox_center_ = false;
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
     latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -796,6 +797,7 @@ private:
     handoff_place_controller_target_.reset();
     resetEefRefinementMotionState();
     eef_refinement_object_in_target_.reset();
+    eef_refinement_use_bbox_center_ = false;
     min_depth_reached_ = false;
     latest_depth_object_in_target_.reset();
     latest_depth_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -849,6 +851,7 @@ private:
     std::string object_block_reason;
     auto maybe_object = estimateObjectPoint(&object_block_reason);
     bool using_latched_depth_for_pregrasp = false;
+    bool using_visual_bbox_for_pregrasp = false;
     bool command_published = false;
     if (useColorTriangulationAfterMinDepth()) {
       std::string color_reason;
@@ -883,6 +886,10 @@ private:
           (front_bbox_size_close_ready && eef_bbox_ready);
         if (front_size_close_ready) {
           maybe_object = front_size_object ? front_size_object : depth_reference;
+          if (!maybe_object && eef_bbox_ready) {
+            maybe_object = makeVisualPregraspObject(eef_tf);
+            using_visual_bbox_for_pregrasp = true;
+          }
           using_latched_depth_for_pregrasp = true;
           object_block_reason.clear();
           std::ostringstream status;
@@ -898,6 +905,7 @@ private:
           status << " front_bbox_size_ready=" << (front_bbox_size_close_ready ? "true" : "false")
                  << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
                  << " eef_bbox_ready=" << (eef_bbox_ready ? "true" : "false")
+                 << " visual_bbox_fallback=" << (using_visual_bbox_for_pregrasp ? "true" : "false")
                  << ": " << color_reason;
           publishStatus(status.str());
         } else {
@@ -922,6 +930,10 @@ private:
           (front_bbox_size_close_ready && eef_bbox_ready);
         if (color_goal_x > color_triangulation_base_stop_object_x_m_ && front_size_close_ready) {
           maybe_object = front_size_object ? front_size_object : depth_reference;
+          if (!maybe_object && eef_bbox_ready) {
+            maybe_object = makeVisualPregraspObject(eef_tf);
+            using_visual_bbox_for_pregrasp = true;
+          }
           using_latched_depth_for_pregrasp = true;
           object_block_reason.clear();
           std::ostringstream status;
@@ -937,7 +949,8 @@ private:
           }
           status << " front_bbox_size_ready=" << (front_bbox_size_close_ready ? "true" : "false")
                  << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
-                 << " eef_bbox_ready=" << (eef_bbox_ready ? "true" : "false");
+                 << " eef_bbox_ready=" << (eef_bbox_ready ? "true" : "false")
+                 << " visual_bbox_fallback=" << (using_visual_bbox_for_pregrasp ? "true" : "false");
           publishStatus(status.str());
         } else {
           maybe_object = maybe_color_object;
@@ -1052,6 +1065,7 @@ private:
 	        return;
       }
       eef_refinement_object_in_target_ = object;
+      eef_refinement_use_bbox_center_ = using_visual_bbox_for_pregrasp;
       stage_ = GraspStage::EEF_REFINE;
       stable_cycles_ = 0;
       captureEefRpyReference(eef_tf);
@@ -1232,6 +1246,20 @@ private:
     }
     return latest_eef_bbox_ &&
       (stamp - latest_eef_bbox_->stamp).seconds() <= max_target_age_s_;
+  }
+
+  geometry_msgs::msg::PointStamped makeVisualPregraspObject(
+    const geometry_msgs::msg::TransformStamped & eef_tf)
+  {
+    geometry_msgs::msg::PointStamped object;
+    object.header.stamp = now();
+    object.header.frame_id = target_frame_;
+    object.point.x = std::max(
+      color_triangulation_min_object_x_m_,
+      color_triangulation_base_stop_object_x_m_ - grasp_offset_x_);
+    object.point.y = eef_tf.transform.translation.y - grasp_offset_y_;
+    object.point.z = eef_tf.transform.translation.z - grasp_offset_z_;
+    return object;
   }
 
   bool shouldStartEefRefinementByDepth()
@@ -1437,6 +1465,7 @@ private:
       info.fy * object_in_eef_camera.point.y / object_in_eef_camera.point.z + info.cy :
       std::numeric_limits<double>::quiet_NaN();
     const bool projected_center_valid =
+      !eef_refinement_use_bbox_center_ &&
       std::isfinite(projected_u) && std::isfinite(projected_v) &&
       projected_u >= 0.0 && projected_u < static_cast<double>(info.width) &&
       projected_v >= 0.0 && projected_v < static_cast<double>(info.height);
@@ -3665,6 +3694,7 @@ private:
   std::optional<geometry_msgs::msg::PointStamped> latest_depth_object_in_target_;
 	  rclcpp::Time latest_depth_object_stamp_;
   std::optional<geometry_msgs::msg::PointStamped> eef_refinement_object_in_target_;
+  bool eef_refinement_use_bbox_center_{false};
 	  sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
 	  std::optional<std::array<double, 4>> latest_arm_joint_positions_;
 	  rclcpp::Time latest_joint_state_stamp_;
