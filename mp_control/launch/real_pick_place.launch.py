@@ -254,7 +254,7 @@ def generate_launch_description():
             "yolo_class_name": auto_init_yolo_class_name,
             "yolo_max_detections": ParameterValue(auto_init_yolo_max_detections, value_type=int),
             "yolo_lock_target": False,
-            "yolo_min_accept_confidence": 0.15,
+            "yolo_min_accept_confidence": 0.05,
             "yolo_locked_min_accept_confidence": 0.35,
             "yolo_max_center_jump_ratio": 0.08,
             "yolo_anchor_max_center_jump_ratio": 0.18,
@@ -263,7 +263,7 @@ def generate_launch_description():
             "yolo_max_area_ratio_change": 1.80,
             "continuous_publish": True,
             "continuous_publish_period_s": 0.35,
-            "reuse_last_bbox_on_loss": False,
+            "reuse_last_bbox_on_loss": True,
             "lock_first_bbox": False,
         }],
         condition=IfCondition(start_auto_init_bbox),
@@ -550,12 +550,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_min_bbox_width_px",
-            default_value="12.0",
+            default_value="6.0",
             description="Minimum detected bbox width in pixels.",
         ),
         DeclareLaunchArgument(
             "auto_init_min_bbox_height_px",
-            default_value="12.0",
+            default_value="6.0",
             description="Minimum detected bbox height in pixels.",
         ),
         DeclareLaunchArgument(
