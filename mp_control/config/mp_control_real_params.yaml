@@ -28,6 +28,11 @@ mp_control_node:
 
     target_frame: base_link
     end_effector_frame: end_effector_link
+    # Pose diagnostics and roll-control frame selection.
+    # link5 is the joint4 child side before the gripper jaws, while
+    # end_effector_link is the gripper-center control frame used for RPY hold.
+    joint4_pose_frame: link5
+    gripper_pose_frame: end_effector_link
     camera_frame_override: ""
     eef_camera_frame_override: eef_usb_camera_optical_frame
 
@@ -92,7 +97,7 @@ mp_control_node:
     # approaching until color_triangulation_base_stop_object_x_m.
     eef_refinement_start_object_x_m: 0.30
     arm_start_max_error_m: 0.50
-    arm_start_max_object_x_m: 0.195
+    arm_start_max_object_x_m: 0.185
     object_height_m: 0.10
     eef_init_bbox_min_size_px: 32.0
     eef_init_bbox_max_size_px: 180.0
@@ -153,41 +158,44 @@ mp_control_node:
     eef_rpy_gain: 0.8
     eef_refine_max_angular_speed: 0.25
     eef_forward_after_align: true
-    eef_forward_distance_m: 0.08
-    eef_forward_speed_mps: 0.018
-    # Real grasp sequence: stop base, build pregrasp pose, advance the EEF
-    # straight for this duration, then close the gripper.
-    eef_forward_fixed_duration_s: 1.0
+    eef_forward_distance_m: 0.10
+    eef_forward_speed_mps: 0.024
+    # Real grasp sequence: stop base, build pregrasp pose, advance the EEF by
+    # distance instead of a fixed timer, then close the gripper.
+    eef_forward_fixed_duration_s: 0.0
+    # If a staged arm-extension gate is enabled again later, abort instead of
+    # pushing one stalled joint forever.
+    eef_forward_gate_timeout_s: 5.0
     # Start final forward before the stricter close-ready threshold because
     # Servo can stall while trying to remove the last few pixels of lateral error.
     eef_forward_start_tolerance_px: 90.0
-    # Final EEF advance uses staged joint nudges on real hardware.
-    # joint3 extends first, then joint4 preserves the stay-pose gripper roll.
-    # joint2 is not lowered further here because that can cover the front Astra
-    # camera while the visual grasp confirmation still depends on the front bbox.
-    # This bypasses MoveIt Servo collision/singularity scaling that can stall
-    # when the object is already close to the gripper.
+    # Final EEF advance uses simultaneous joint nudges on real hardware.
+    # joint2, joint3, and joint4 are sent in one trajectory point so joint4
+    # never enters a joint4-only correction loop near the base frame.
     eef_forward_use_joint_nudge: true
-    eef_forward_joint2_delta_rad: 0.025
-    eef_forward_joint3_delta_rad: -0.065
-    # Joint3 must keep extending during the final forward nudge, but do not
-    # drive it past this controller-side lower bound on the real arm.
-    eef_forward_joint3_lower_limit_rad: -1.55
-    eef_forward_joint_nudge_duration_s: 0.80
-    eef_forward_joint_nudge_period_s: 0.35
-    # Keep this parameter for compatibility, but the real final nudge now uses
-    # one synchronized trajectory point so joint2/joint3/joint4 move together.
+    eef_forward_joint2_delta_rad: 0.035
+    eef_forward_joint3_delta_rad: -0.060
+    eef_forward_joint_nudge_duration_s: 0.60
+    eef_forward_joint_nudge_period_s: 0.25
+    # Keep this parameter for compatibility. The real final nudge now sends
+    # joint2/joint3/joint4 in one trajectory point instead of using this ratio.
     eef_forward_joint3_first_duration_ratio: 0.65
+    # Keep staged joint4 disabled on the real robot. The staged mode can leave
+    # joint2/joint3 fixed while joint4 alone keeps pushing into the base frame.
+    eef_forward_joint4_after_joint3_complete: false
+    eef_forward_joint3_complete_delta_rad: 0.25
+    eef_forward_joint3_complete_tolerance_rad: 0.015
+    eef_forward_joint4_finish_tolerance_rad: 0.08
     # Additional EEF forward keeps the gripper roll, not joint4 itself.
     # Hardware observation takes priority over the model sign. Keep the
     # compensation direction opposite to the upward-looking motion, but limit
     # joint4 to a smaller correction than joint2/joint3 so the gripper does not
     # point down before the arm is fully extended.
     eef_forward_roll_joint2_weight: 0.0
-    eef_forward_roll_joint3_weight: 0.3
+    eef_forward_roll_joint3_weight: 0.0
     eef_forward_roll_joint4_weight: 1.0
-    eef_forward_joint4_rpy_roll_gain: 0.3
-    eef_forward_joint4_rpy_roll_max_delta_rad: 0.008
+    eef_forward_joint4_rpy_roll_gain: 0.0
+    eef_forward_joint4_rpy_roll_max_delta_rad: 0.0
     # Cap each joint4 target step so repeated final nudge does not slowly point
     # the gripper/EEF camera toward the floor.
     eef_forward_joint4_max_delta_rad: 0.010
@@ -201,14 +209,14 @@ mp_control_node:
     # Extra offset is disabled; forcing joint4 past its URDF lower limit causes
     # eef_usb_camera_link/link3 collision while the real fix is joint4 direction.
     gripper_down_joint4_offset_rad: 0.0
-    # During final EEF forward, the 1.0 s fixed-duration gate is the primary
-    # close trigger. Bbox shrink is kept as a secondary confirmation after the
-    # fixed-duration gate, not as an early close trigger.
-    close_on_front_bbox_shrink: true
+    # During final EEF forward, distance and joint3 extension are the primary
+    # close gates. Bbox shrink is kept disabled so rejected/oversized EEF bbox
+    # observations cannot close the gripper early.
+    close_on_front_bbox_shrink: false
     front_bbox_close_area_ratio: 0.55
-    close_on_eef_bbox_shrink: true
+    close_on_eef_bbox_shrink: false
     eef_bbox_close_area_ratio: 0.55
-    eef_forward_min_advance_before_close_m: 0.04
+    eef_forward_min_advance_before_close_m: 0.08
     # After visual grasp confirmation, keep holding the base tracker, rotate
     # only manipulator joint1 by 180 degrees toward the follower, open the
     # gripper, then return the manipulator to the saved stay pose. Do not lift
@@ -238,7 +246,7 @@ mp_control_node:
     eef_front_camera_offset_x_m: -0.05
     eef_front_camera_offset_y_m: 0.0
     eef_front_camera_offset_z_m: 0.15
-    color_triangulation_base_stop_object_x_m: 0.195
+    color_triangulation_base_stop_object_x_m: 0.185
     color_triangulation_min_object_x_m: 0.05
 
     gripper_open_position: 0.019
