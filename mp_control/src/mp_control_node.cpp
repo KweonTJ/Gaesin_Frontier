@@ -468,6 +468,8 @@ private:
       declare_parameter<double>("eef_bbox_close_area_ratio", 0.60);
     eef_forward_min_advance_before_close_m_ =
       declare_parameter<double>("eef_forward_min_advance_before_close_m", 0.025);
+    close_after_full_eef_forward_extension_ =
+      declare_parameter<bool>("close_after_full_eef_forward_extension", false);
     handoff_after_grasp_ = declare_parameter<bool>("handoff_after_grasp", false);
     handoff_lift_joint2_delta_rad_ =
       declare_parameter<double>("handoff_lift_joint2_delta_rad", 0.25);
@@ -477,6 +479,8 @@ private:
       declare_parameter<double>("handoff_joint_move_duration_s", 1.0);
     handoff_joint_settle_s_ =
       declare_parameter<double>("handoff_joint_settle_s", 0.4);
+    handoff_republish_period_s_ =
+      declare_parameter<double>("handoff_republish_period_s", 0.25);
     handoff_rotate_angle_rad_ =
       declare_parameter<double>("handoff_rotate_angle_rad", 3.14159265358979323846);
     handoff_rotate_angular_speed_rad_s_ =
@@ -821,8 +825,10 @@ private:
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
+    handoff_stay_controller_target_.reset();
     resetEefRefinementMotionState();
     eef_refinement_object_in_target_.reset();
     eef_refinement_use_bbox_center_ = false;
@@ -866,8 +872,10 @@ private:
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
+    handoff_stay_controller_target_.reset();
     resetEefRefinementMotionState();
     eef_refinement_object_in_target_.reset();
     eef_refinement_use_bbox_center_ = false;
@@ -1756,7 +1764,7 @@ private:
     front_bbox_area_at_eef_forward_start_ = latestFreshFrontBboxArea();
     eef_bbox_area_at_eef_forward_start_ = latestFreshEefBboxArea();
     stable_cycles_ = 0;
-    publishEefForwardAdvanceCommand(rpy_error);
+    publishEefForwardAdvanceCommand(rpy_error, false);
 
     std::ostringstream status;
     status << reason
@@ -1815,22 +1823,32 @@ private:
       return;
     }
 
-    const bool joint3_extension_complete =
-      !joint_progress_gate_enabled ||
-      !joint_progress.available ||
-      joint_progress.joint3_complete ||
+    const bool distance_extension_complete =
+      advanced_x >= eef_forward_distance_m_;
+    const bool min_advance_complete =
       advanced_x >= eef_forward_min_advance_before_close_m_;
+    const bool joint3_extension_complete =
+      joint_progress_gate_enabled &&
+      joint_progress.available &&
+      joint_progress.joint3_complete;
+    const bool joint_based_extension_complete =
+      joint3_extension_complete && min_advance_complete;
     const bool arm_extension_complete =
-      joint3_extension_complete;
+      distance_extension_complete ||
+      joint_based_extension_complete;
+    const bool continue_joint3_after_required =
+      joint3_extension_complete &&
+      !min_advance_complete &&
+      !distance_extension_complete;
     const bool fixed_duration_mode = eef_forward_fixed_duration_s_ > 0.0;
     const bool elapsed_enough_for_close =
       !fixed_duration_mode || elapsed_s >= eef_forward_fixed_duration_s_;
     const bool advanced_enough_for_visual_close =
-      advanced_x >= eef_forward_min_advance_before_close_m_ && elapsed_enough_for_close;
+      min_advance_complete && elapsed_enough_for_close;
     const bool forward_stalled =
       eef_forward_gate_timeout_s_ > 0.0 &&
       elapsed_s >= eef_forward_gate_timeout_s_ &&
-      advanced_x < eef_forward_min_advance_before_close_m_;
+      !arm_extension_complete;
     if (forward_stalled) {
       abortEefForwardAdvance(
         "EEF forward aborted: arm extension gate timeout; possible collision or joint stall",
@@ -1867,12 +1885,9 @@ private:
     }
     const bool should_continue_forward =
       (fixed_duration_mode && elapsed_s < eef_forward_fixed_duration_s_) ||
-      (!fixed_duration_mode &&
-      advanced_x < eef_forward_distance_m_ &&
-      !advanced_enough_for_visual_close) ||
-      !arm_extension_complete;
+      (!fixed_duration_mode && !arm_extension_complete);
     if (should_continue_forward) {
-      publishEefForwardAdvanceCommand(rpy_error);
+      publishEefForwardAdvanceCommand(rpy_error, continue_joint3_after_required);
       std::ostringstream status;
       status << "eef aligned; advancing forward before grasp: advanced_x="
              << advanced_x << "/" << eef_forward_distance_m_
@@ -1887,8 +1902,16 @@ private:
              << (advanced_enough_for_visual_close ? "true" : "false")
              << " fixed_duration_mode="
              << (fixed_duration_mode ? "true" : "false")
+             << " distance_extension_complete="
+             << (distance_extension_complete ? "true" : "false")
+             << " min_advance_complete="
+             << (min_advance_complete ? "true" : "false")
              << " joint3_extension_complete="
              << (joint3_extension_complete ? "true" : "false")
+             << " joint_based_extension_complete="
+             << (joint_based_extension_complete ? "true" : "false")
+             << " continue_joint3_after_required="
+             << (continue_joint3_after_required ? "true" : "false")
              << " arm_extension_complete="
              << (arm_extension_complete ? "true" : "false")
              << " gate_timeout=" << eef_forward_gate_timeout_s_
@@ -1907,19 +1930,37 @@ private:
     stable_cycles_ += 1;
     publishStop();
     if (stable_cycles_ >= close_after_stable_cycles_) {
-      closeAndCompleteWhenVisualReady(
-        "eef fixed-pose forward advance complete; width-aware gripper command sent",
-        "gripper close commanded after EEF forward advance; waiting for front-only visual grasp confirmation");
+      if (close_after_full_eef_forward_extension_) {
+        if (close_gripper_on_arrival_ && !close_sent_) {
+          sendGripperGraspForObject();
+          close_sent_ = true;
+        }
+        completeGrasp(
+          "eef full forward extension reached; width-aware gripper command sent; " +
+          visualGraspStateText(currentVisualGraspState()));
+      } else {
+        closeAndCompleteWhenVisualReady(
+          "eef fixed-pose forward advance complete; width-aware gripper command sent",
+          "gripper close commanded after EEF forward advance; waiting for front-only visual grasp confirmation");
+      }
     } else {
       std::ostringstream status;
       status << "eef forward advance complete; holding before closing"
              << " advanced_x=" << advanced_x << "/" << eef_forward_distance_m_
              << " elapsed=" << elapsed_s
              << "/" << eef_forward_fixed_duration_s_
+             << " distance_extension_complete="
+             << (distance_extension_complete ? "true" : "false")
+             << " min_advance_complete="
+             << (min_advance_complete ? "true" : "false")
              << " joint3_extension_complete="
              << (joint3_extension_complete ? "true" : "false")
+             << " joint_based_extension_complete="
+             << (joint_based_extension_complete ? "true" : "false")
              << " arm_extension_complete="
              << (arm_extension_complete ? "true" : "false")
+             << " close_after_full_eef_forward_extension="
+             << (close_after_full_eef_forward_extension_ ? "true" : "false")
              << formatEefForwardJointProgress(joint_progress)
              << " rpy_err=(" << rpy_error.roll << ", " << rpy_error.pitch
              << ", " << rpy_error.yaw << ")"
@@ -2383,6 +2424,7 @@ private:
     eef_forward_start_x_m_ = 0.0;
     eef_forward_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_start_joint_positions_.reset();
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     front_bbox_area_at_eef_forward_start_.reset();
     eef_bbox_area_at_eef_forward_start_.reset();
   }
@@ -2490,9 +2532,14 @@ private:
       -eef_refine_max_angular_speed_, eef_refine_max_angular_speed_);
   }
 
-  void publishEefForwardAdvanceCommand(const RpyError & rpy_error)
+  void publishEefForwardAdvanceCommand(
+    const RpyError & rpy_error,
+    bool allow_joint_nudge_after_joint3_complete)
   {
-    if (eef_forward_use_joint_nudge_ && publishEefForwardJointNudge(rpy_error)) {
+    if (
+      eef_forward_use_joint_nudge_ &&
+      publishEefForwardJointNudge(rpy_error, allow_joint_nudge_after_joint3_complete))
+    {
       return;
     }
 
@@ -2506,7 +2553,9 @@ private:
     twist_pub_->publish(cmd);
   }
 
-  bool publishEefForwardJointNudge(const RpyError & rpy_error)
+  bool publishEefForwardJointNudge(
+    const RpyError & rpy_error,
+    bool allow_after_joint3_complete)
   {
     const auto stamp = now();
     const double effective_nudge_period_s = std::max(
@@ -2536,7 +2585,10 @@ private:
     const bool defer_joint4 = staged_joint4 && !progress.joint3_complete;
     std::string joint_stage = defer_joint4 ? "joint2,joint3" : "joint4";
 
-    if (progress.available && progress.complete && !staged_joint4) {
+    if (
+      progress.available && progress.complete && !staged_joint4 &&
+      !allow_after_joint3_complete)
+    {
       publishStop();
       eef_forward_last_joint_nudge_stamp_ = stamp;
       std::ostringstream status;
@@ -2551,18 +2603,25 @@ private:
       return true;
     }
 
-    if (!staged_joint4 || !progress.joint3_complete) {
-      controller_target[1] = stepJointWithoutReversingTowardLimit(
-        (*current)[1],
-        eef_forward_joint2_delta_rad_,
-        joint_pregrasp_min_positions_[1],
-        joint_pregrasp_max_positions_[1]);
+    const bool continue_joint3_after_required =
+      allow_after_joint3_complete && progress.available && progress.joint3_complete;
+
+    if (!staged_joint4 || !progress.joint3_complete || continue_joint3_after_required) {
+      if (continue_joint3_after_required) {
+        controller_target[1] = (*current)[1];
+      } else {
+        controller_target[1] = stepJointWithoutReversingTowardLimit(
+          (*current)[1],
+          eef_forward_joint2_delta_rad_,
+          joint_pregrasp_min_positions_[1],
+          joint_pregrasp_max_positions_[1]);
+      }
       const double joint3_step = staged_joint4 ?
         std::min(std::abs(eef_forward_joint3_delta_rad_), joint3_remaining) :
         std::abs(eef_forward_joint3_delta_rad_);
       controller_target[2] = (*current)[2] + joint3_direction * joint3_step;
       if (!staged_joint4) {
-        joint_stage = "joint2,joint3,joint4";
+        joint_stage = continue_joint3_after_required ? "joint3,joint4" : "joint2,joint3,joint4";
       }
     } else {
       controller_target[1] = (*current)[1];
@@ -2640,6 +2699,10 @@ private:
            << " raw_target=" << formatJointArray(raw_target)
            << " controller_target=" << formatJointArray(controller_target)
            << " simultaneous_joints=" << joint_stage
+           << " allow_after_joint3_complete="
+           << (allow_after_joint3_complete ? "true" : "false")
+           << " continue_joint3_after_required="
+           << (continue_joint3_after_required ? "true" : "false")
            << " joint4_deferred_until_joint3_complete="
            << (defer_joint4 ? "true" : "false")
            << formatEefForwardJointProgress(progress)
@@ -3696,8 +3759,10 @@ private:
     publishBaseStop();
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
+    handoff_stay_controller_target_.reset();
     stage_ = GraspStage::HANDOFF_ROTATE;
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     publishStatus(grasp_status + "; handoff joint1 turn started", true);
   }
 
@@ -3748,10 +3813,28 @@ private:
     const auto raw_target = jointNudgeRawTargetFromControllerTarget(*current, target);
 
     trajectory_msgs::msg::JointTrajectory msg;
-    msg.header.stamp = now();
+    const auto stamp = now();
+    msg.header.stamp = stamp;
     msg.joint_names.assign(arm_joint_names_.begin(), arm_joint_names_.end());
     appendJointTrajectoryPoint(msg, raw_target, handoff_joint_move_duration_s_);
     joint_trajectory_pub_->publish(msg);
+    handoff_last_publish_stamp_ = stamp;
+  }
+
+  void maybeRepublishHandoffJointTrajectory(
+    const std::optional<std::array<double, 4>> & controller_target)
+  {
+    if (!controller_target || handoff_republish_period_s_ <= 0.0) {
+      return;
+    }
+    const auto stamp = now();
+    if (
+      handoff_last_publish_stamp_.nanoseconds() != 0 &&
+      (stamp - handoff_last_publish_stamp_).seconds() < handoff_republish_period_s_)
+    {
+      return;
+    }
+    publishHandoffJointTrajectory(*controller_target);
   }
 
   void updateHandoffLift()
@@ -3776,10 +3859,12 @@ private:
 
     publishStop();
     publishBaseStop();
+    maybeRepublishHandoffJointTrajectory(handoff_lift_controller_target_);
     if ((stamp - handoff_stage_start_stamp_).seconds() >=
         handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
       stage_ = GraspStage::HANDOFF_ROTATE;
-      handoff_stage_start_stamp_ = stamp;
+      handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       publishStatus("handoff rotate: turning 180deg toward follower", true);
     }
   }
@@ -3806,10 +3891,12 @@ private:
 
     publishStop();
     publishBaseStop();
+    maybeRepublishHandoffJointTrajectory(handoff_lift_controller_target_);
     if ((stamp - handoff_stage_start_stamp_).seconds() >=
         handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
       stage_ = GraspStage::HANDOFF_PLACE;
       handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       publishStatus("handoff place: holding current arm pose over follower side", true);
     }
   }
@@ -3841,6 +3928,7 @@ private:
 
     publishStop();
     publishBaseStop();
+    maybeRepublishHandoffJointTrajectory(handoff_place_controller_target_);
     if ((stamp - handoff_stage_start_stamp_).seconds() >=
         handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
       stage_ = GraspStage::HANDOFF_RELEASE;
@@ -3862,6 +3950,7 @@ private:
 
     stage_ = GraspStage::HANDOFF_STAY;
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     publishStatus("handoff release complete; returning manipulator to stay pose", true);
   }
 
@@ -3873,16 +3962,18 @@ private:
       for (std::size_t i = 0; i < target.size(); ++i) {
         target[i] = handoff_stay_joint_positions_[i];
       }
-      publishHandoffJointTrajectory(target);
+      handoff_stay_controller_target_ = clampHandoffTarget(target);
+      publishHandoffJointTrajectory(*handoff_stay_controller_target_);
       handoff_stage_start_stamp_ = stamp;
       publishStatus(
         "handoff stay: moving manipulator back to saved stay pose; target=" +
-        formatJointArray(target), true);
+        formatJointArray(*handoff_stay_controller_target_), true);
       return;
     }
 
     publishStop();
     publishBaseStop();
+    maybeRepublishHandoffJointTrajectory(handoff_stay_controller_target_);
     if ((stamp - handoff_stage_start_stamp_).seconds() <
         handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
       publishStatus("handoff stay: waiting for manipulator stay pose settle");
@@ -3892,9 +3983,12 @@ private:
     done_ = true;
     active_ = false;
     eef_refinement_object_in_target_.reset();
-    publishBaseHold(false);
+    publishBaseHold(true);
+    publishBaseStop();
     publishCargoEvent("loaded", true);
-    publishStatus("cargo_loaded: placed on follower side by joint1 turn; arm in stay pose", true);
+    publishStatus(
+      "cargo_loaded: placed on follower side by joint1 turn; arm in stay pose; base hold kept",
+      true);
   }
 
   bool closeAndCompleteWhenVisualReady(
@@ -4305,11 +4399,13 @@ private:
   bool close_on_eef_bbox_shrink_{false};
   double eef_bbox_close_area_ratio_{0.60};
   double eef_forward_min_advance_before_close_m_{0.025};
+  bool close_after_full_eef_forward_extension_{false};
   bool handoff_after_grasp_{false};
   double handoff_lift_joint2_delta_rad_{0.25};
   double handoff_place_joint2_delta_rad_{-0.20};
   double handoff_joint_move_duration_s_{1.0};
   double handoff_joint_settle_s_{0.4};
+  double handoff_republish_period_s_{0.25};
   double handoff_rotate_angle_rad_{3.14159265358979323846};
   double handoff_rotate_angular_speed_rad_s_{0.45};
   double handoff_release_settle_s_{0.5};
@@ -4419,8 +4515,10 @@ private:
   rclcpp::Time eef_forward_last_joint_nudge_stamp_;
   rclcpp::Time eef_forward_start_stamp_;
   rclcpp::Time handoff_stage_start_stamp_;
+  rclcpp::Time handoff_last_publish_stamp_;
   std::optional<std::array<double, 4>> handoff_lift_controller_target_;
   std::optional<std::array<double, 4>> handoff_place_controller_target_;
+  std::optional<std::array<double, 4>> handoff_stay_controller_target_;
   double eef_forward_start_x_m_{0.0};
 	};
 
