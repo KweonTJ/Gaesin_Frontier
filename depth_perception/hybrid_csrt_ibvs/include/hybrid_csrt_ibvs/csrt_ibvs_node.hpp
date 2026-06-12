@@ -9,6 +9,7 @@
 #include <string>
 
 #include <geometry_msgs/msg/twist.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -51,15 +52,20 @@ private:
     geometry_msgs::msg::Twist base_cmd;
     geometry_msgs::msg::TwistStamped arm_cmd;
     std::optional<double> depth_m;
+    std::optional<double> triangulated_object_x_m;
+    std::string range_status;
     double x_error_norm{0.0};
     double y_error_norm{0.0};
     double area_ratio{0.0};
     bool depth_too_close{false};
+    bool using_triangulation{false};
   };
 
   void onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg);
   void onDepth(const sensor_msgs::msg::Image::ConstSharedPtr msg);
   void onCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg);
+  void onEefBbox(const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg);
+  void onEefCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg);
   void onInitBbox(const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg);
   void onBaseHold(const std_msgs::msg::Bool::ConstSharedPtr msg);
   void watchdog();
@@ -78,7 +84,12 @@ private:
     const cv::Size & image_size,
     const rclcpp::Time & current_time) const;
   IbvsResult computeIbvsCommand(const cv::Rect & bbox, const cv::Size & image_size, const rclcpp::Time & stamp);
-  std::optional<double> estimateDepthMeters(const cv::Rect & bbox, const cv::Size & image_size, const rclcpp::Time & image_stamp) const;
+  std::optional<double> estimateDepthMeters(const cv::Rect & bbox, const cv::Size & image_size, const rclcpp::Time & image_stamp);
+  std::optional<double> estimateTriangulatedObjectX(
+    const cv::Rect & front_bbox,
+    const cv::Size & front_image_size,
+    std::string * reason = nullptr);
+  bool isEefBboxFresh();
   std::optional<double> pixelToMeters(const cv::Mat & depth, const std::string & encoding, int row, int col) const;
   void publishDebugImage(const sensor_msgs::msg::Image::ConstSharedPtr & src_msg, const cv::Mat & frame, const cv::Rect & bbox, const IbvsResult & ibvs, bool tracking_ok) const;
   void publishDebugImageNoTrack(
@@ -86,6 +97,12 @@ private:
     const cv::Mat & frame,
     const std::string & reason) const;
   void publishStatus(const std::string & text, bool force = false);
+  void publishCloseRangeReady(bool ready, bool force = false);
+  void publishStableObjectPoint(
+    const cv::Rect & bbox,
+    const cv::Size & image_size,
+    const rclcpp::Time & stamp,
+    double range_m);
   void publishStop(bool force = false);
   std::string stateToString() const;
 
@@ -99,10 +116,14 @@ private:
   std::string image_topic_;
   std::string depth_topic_;
   std::string camera_info_topic_;
+  std::string eef_tracked_bbox_topic_;
+  std::string eef_camera_info_topic_;
   std::string init_bbox_topic_;
   std::string tracked_bbox_topic_;
   std::string cmd_vel_topic_;
   std::string base_hold_topic_;
+  std::string close_range_ready_topic_;
+  std::string stable_object_topic_;
   std::string arm_twist_topic_;
   std::string debug_image_topic_;
   std::string status_topic_;
@@ -120,6 +141,7 @@ private:
   bool accept_detector_bbox_while_tracking_{true};
   bool lock_tracked_bbox_size_{true};
   double detector_bbox_override_timeout_s_{0.75};
+  double min_tracked_bbox_size_ratio_{0.0};
   bool force_straight_approach_{false};
   bool enable_base_yaw_{false};
   double reinit_min_iou_{0.02};
@@ -151,6 +173,39 @@ private:
   double max_angular_z_{0.55};
   double max_arm_linear_{0.025};
 
+  // Close-range triangulation parameters
+  bool use_triangulation_after_min_depth_{false};
+  bool use_eef_front_camera_extrinsic_override_{false};
+  double triangulation_start_depth_m_{0.47};
+  double triangulation_start_bbox_area_ratio_{0.0};
+  double triangulation_start_bbox_height_ratio_{0.0};
+  double close_ready_bbox_height_ratio_{0.95};
+  double close_ready_bbox_area_ratio_{0.50};
+  double triangulation_stop_x_m_{0.30};
+  double triangulation_max_speed_mps_{0.04};
+  double triangulation_gain_{0.4};
+  double triangulation_fallback_speed_mps_{0.005};
+  double triangulation_fallback_max_area_ratio_{0.30};
+  double no_depth_visual_approach_speed_mps_{0.0};
+  double no_depth_visual_approach_max_area_ratio_{0.10};
+  double no_depth_visual_approach_max_height_ratio_{0.60};
+  double triangulation_timeout_s_{2.0};
+  double triangulation_min_range_m_{0.06};
+  double triangulation_max_range_m_{1.0};
+  double triangulation_max_ray_gap_m_{0.10};
+  double eef_front_camera_offset_x_m_{-0.05};
+  double eef_front_camera_offset_y_m_{0.0};
+  double eef_front_camera_offset_z_m_{0.15};
+  bool use_eef_front_camera_optical_offset_{false};
+  double eef_front_camera_optical_offset_x_m_{0.0};
+  double eef_front_camera_optical_offset_y_m_{-0.15};
+  double eef_front_camera_optical_offset_z_m_{-0.05};
+  bool triangulation_flip_front_x_{false};
+  bool triangulation_flip_front_y_{false};
+  bool triangulation_flip_eef_x_{false};
+  bool triangulation_flip_eef_y_{false};
+  bool triangulation_flip_eef_z_{false};
+
   // Depth parameters
   int depth_roi_radius_px_{6};
   double depth_bbox_inner_scale_{0.7};
@@ -161,10 +216,21 @@ private:
   double max_valid_depth_m_{3.0};
   double emergency_stop_depth_m_{0.18};
   double max_depth_stamp_age_s_{0.35};
+  int min_depth_samples_{30};
+  int stable_depth_frames_{3};
+  double depth_std_max_m_{0.08};
+  double depth_min_fill_ratio_{0.25};
+  double depth_jump_limit_m_{0.10};
+  std::optional<double> last_accepted_depth_m_;
+  std::optional<double> pending_depth_m_;
+  int stable_depth_count_{0};
+  std::string last_depth_filter_status_;
 
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr eef_bbox_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr eef_camera_info_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr init_bbox_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr base_hold_sub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
@@ -172,6 +238,8 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_image_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr tracked_bbox_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr close_range_ready_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr stable_object_pub_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
 
 #ifdef HYBRID_CSRT_IBVS_HAS_OPENCV_TRACKING
@@ -189,6 +257,8 @@ private:
   rclcpp::Time last_detector_bbox_stamp_;
   bool stop_sent_{true};
   std::atomic_bool base_hold_active_{false};
+  bool min_depth_reached_{false};
+  bool close_range_ready_sent_{false};
 
   mutable std::mutex bbox_mutex_;
   std::optional<cv::Rect> pending_init_bbox_;
@@ -204,6 +274,18 @@ private:
   double fy_{0.0};
   double camera_cx_{0.0};
   double camera_cy_{0.0};
+  int camera_width_{0};
+  int camera_height_{0};
+  std::string camera_frame_id_;
+
+  mutable std::mutex eef_mutex_;
+  std::optional<cv::Rect> latest_eef_bbox_;
+  rclcpp::Time latest_eef_bbox_stamp_;
+  bool have_eef_camera_info_{false};
+  double eef_fx_{0.0};
+  double eef_fy_{0.0};
+  double eef_cx_{0.0};
+  double eef_cy_{0.0};
 };
 
 }  // namespace hybrid_csrt_ibvs

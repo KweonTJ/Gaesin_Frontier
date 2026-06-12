@@ -72,6 +72,21 @@ class AutoInitBbox(Node):
         self.box_center_weight = float(self.declare_parameter("box_center_weight", 0.55).value)
         self.box_area_weight = float(self.declare_parameter("box_area_weight", 0.30).value)
         self.box_depth_weight = float(self.declare_parameter("box_depth_weight", 0.15).value)
+        self.depth_first_front_bbox = bool(
+            self.declare_parameter("depth_first_front_bbox", False).value)
+        self.require_depth_for_front_yolo = bool(
+            self.declare_parameter("require_depth_for_front_yolo", True).value)
+        self.depth_yolo_iou_min = float(
+            self.declare_parameter("depth_yolo_iou_min", 0.30).value)
+        self.depth_yolo_min_pixels = int(
+            self.declare_parameter("depth_yolo_min_pixels", 80).value)
+        self.depth_yolo_min_fill_ratio = float(
+            self.declare_parameter("depth_yolo_min_fill_ratio", 0.02).value)
+        self.yolo_as_assist_only = bool(
+            self.declare_parameter("yolo_as_assist_only", True).value)
+        self.yolo_image_topic = str(self.declare_parameter("yolo_image_topic", "").value)
+        self.yolo_image_max_age_s = float(
+            self.declare_parameter("yolo_image_max_age_s", 0.75).value)
         self.yolo_model_path = str(self.declare_parameter("yolo_model_path", "").value)
         self.yolo_confidence = float(self.declare_parameter("yolo_confidence", 0.35).value)
         self.yolo_imgsz = int(self.declare_parameter("yolo_imgsz", 640).value)
@@ -93,6 +108,16 @@ class AutoInitBbox(Node):
             self.declare_parameter("yolo_min_area_ratio_change", 0.50).value)
         self.yolo_max_area_ratio_change = float(
             self.declare_parameter("yolo_max_area_ratio_change", 1.80).value)
+        self.yolo_lock_reset_after_misses = int(
+            self.declare_parameter("yolo_lock_reset_after_misses", 0).value)
+        self.yolo_center_score_weight = float(
+            self.declare_parameter("yolo_center_score_weight", 0.35).value)
+        self.yolo_area_score_weight = float(
+            self.declare_parameter("yolo_area_score_weight", 0.25).value)
+        self.bbox_padding_scale_x = max(
+            1.0, float(self.declare_parameter("bbox_padding_scale_x", 1.0).value))
+        self.bbox_padding_scale_y = max(
+            1.0, float(self.declare_parameter("bbox_padding_scale_y", 1.0).value))
 
         self.publish_repeat = int(self.declare_parameter("publish_repeat", 5).value)
         self.repeat_period_s = float(self.declare_parameter("repeat_period_s", 0.12).value)
@@ -133,6 +158,13 @@ class AutoInitBbox(Node):
                 topic,
                 lambda msg, source_topic=topic: self.on_image(msg, source_topic),
                 qos_profile_sensor_data))
+        self.yolo_image_sub = None
+        if self.yolo_image_topic and self.yolo_image_topic not in self.image_topics():
+            self.yolo_image_sub = self.create_subscription(
+                Image,
+                self.yolo_image_topic,
+                self.on_yolo_image,
+                qos_profile_sensor_data)
         self.enable_sub = None
         if self.enable_topic:
             self.enable_sub = self.create_subscription(
@@ -152,12 +184,15 @@ class AutoInitBbox(Node):
         self.last_bbox = None
         self.last_bbox_update_time = 0.0
         self.anchor_bbox = None
+        self.yolo_lock_miss_count = 0
         self.yolo_model = None
         self.yolo_load_failed = False
+        self.latest_yolo_image = None
+        self.latest_yolo_image_time = 0.0
 
         self.publish_status(
             f"waiting for {self.color_mode} target on {self.image_topics()}; publishing bbox to {self.bbox_topic}")
-        if self.color_mode == "yolo":
+        if self.color_mode == "yolo" or self.depth_first_active():
             self.load_yolo_model()
 
     def on_enable(self, msg):
@@ -168,6 +203,9 @@ class AutoInitBbox(Node):
             self.last_bbox = None
             self.last_bbox_update_time = 0.0
             self.anchor_bbox = None
+            self.yolo_lock_miss_count = 0
+            self.latest_yolo_image = None
+            self.latest_yolo_image_time = 0.0
             self.last_publish_time = 0.0
             self.start_time = time.monotonic()
             self.publish_status(
@@ -188,6 +226,15 @@ class AutoInitBbox(Node):
             if topic and topic not in unique_topics:
                 unique_topics.append(topic)
         return unique_topics
+
+    def depth_first_active(self):
+        # return self.color_mode != "yolo" and (
+        #     self.depth_first_front_bbox or self.color_mode == "depth_first_front_bbox")
+        return self.color_mode == "depth_first_front_bbox"
+
+    def on_yolo_image(self, msg):
+        self.latest_yolo_image = msg
+        self.latest_yolo_image_time = time.monotonic()
 
     def publish_status(self, text):
         self.last_status = text
@@ -241,7 +288,15 @@ class AutoInitBbox(Node):
                 f"receiving image: topic={source_topic or self.image_topic} encoding={msg.encoding} size={msg.width}x{msg.height}")
 
         bbox = None
-        if self.color_mode == "box":
+        if self.depth_first_active():
+            bbox = self.depth_first_front_bbox_candidate(msg)
+            image_width = msg.width
+            image_height = msg.height
+            if bbox is None:
+                self.republish_last_bbox("fresh depth-first front bbox unavailable")
+                return
+            mask = None
+        elif self.color_mode == "box":
             bbox = self.depth_box_bbox(msg)
             image_width = msg.width
             image_height = msg.height
@@ -281,7 +336,7 @@ class AutoInitBbox(Node):
             self.throttled_waiting_status(f"target pixels too small: {pixels}")
             return
 
-        x_min, y_min, width, height, pixels = bbox
+        x_min, y_min, width, height, pixels = self.expand_bbox(bbox, image_width, image_height)
         area_ratio = (width * height) / float(max(1, image_width * image_height))
 
         if width < self.min_bbox_width_px or height < self.min_bbox_height_px:
@@ -305,6 +360,44 @@ class AutoInitBbox(Node):
         self.publish_bbox_repeated(bbox_msg)
         self.last_publish_time = time.monotonic()
         self.published = True
+
+    def expand_bbox(self, bbox, image_width, image_height):
+        x_min, y_min, width, height, pixels = bbox
+        scale_x = self.bbox_padding_scale_x
+        scale_y = self.bbox_padding_scale_y
+        if scale_x <= 1.0 and scale_y <= 1.0:
+            return x_min, y_min, width, height, pixels
+
+        image_width = float(max(1, image_width))
+        image_height = float(max(1, image_height))
+        center_x = float(x_min) + 0.5 * float(width)
+        center_y = float(y_min) + 0.5 * float(height)
+        padded_width = min(image_width, max(1.0, float(width) * scale_x))
+        padded_height = min(image_height, max(1.0, float(height) * scale_y))
+
+        x0 = center_x - 0.5 * padded_width
+        x1 = center_x + 0.5 * padded_width
+        y0 = center_y - 0.5 * padded_height
+        y1 = center_y + 0.5 * padded_height
+
+        if x0 < 0.0:
+            x1 -= x0
+            x0 = 0.0
+        if x1 > image_width:
+            x0 -= x1 - image_width
+            x1 = image_width
+        if y0 < 0.0:
+            y1 -= y0
+            y0 = 0.0
+        if y1 > image_height:
+            y0 -= y1 - image_height
+            y1 = image_height
+
+        x0 = float(np.clip(x0, 0.0, image_width - 1.0))
+        y0 = float(np.clip(y0, 0.0, image_height - 1.0))
+        x1 = float(np.clip(x1, x0 + 1.0, image_width))
+        y1 = float(np.clip(y1, y0 + 1.0, image_height))
+        return x0, y0, x1 - x0, y1 - y0, pixels
 
     def throttled_waiting_status(self, reason):
         now = time.monotonic()
@@ -593,7 +686,155 @@ class AutoInitBbox(Node):
                 x, y, width, height, pixels, fill_ratio, depth_std, near_depth, band, score))
         return x, y, width, height, pixels
 
-    def yolo_bbox(self, msg):
+    def depth_support_in_bbox(self, msg, bbox):
+        depth = self.image_to_depth_m(msg)
+        if depth is None:
+            return False, "depth image conversion failed"
+
+        x, y, width, height = [float(v) for v in bbox[:4]]
+        x0 = int(max(0, np.floor(x)))
+        y0 = int(max(0, np.floor(y)))
+        x1 = int(min(msg.width, np.ceil(x + max(1.0, width))))
+        y1 = int(min(msg.height, np.ceil(y + max(1.0, height))))
+        if x1 <= x0 or y1 <= y0:
+            return False, f"invalid bbox crop {self.format_bbox(bbox)}"
+
+        crop = depth[y0:y1, x0:x1]
+        valid = (
+            np.isfinite(crop) &
+            (crop >= self.depth_min_m) &
+            (crop <= self.depth_max_m)
+        )
+        valid_depth = crop[valid]
+        min_pixels = max(1, int(self.depth_yolo_min_pixels))
+        if valid_depth.size < min_pixels:
+            return False, f"valid depth support too small: {valid_depth.size}/{min_pixels}"
+
+        percentile = min(50.0, max(0.1, self.depth_near_percentile))
+        near_depth = float(np.percentile(valid_depth, percentile))
+        band = max(0.005, self.box_depth_band_m)
+        supported_depth = valid_depth[valid_depth <= near_depth + band]
+        support_count = int(supported_depth.size)
+        if support_count < min_pixels:
+            return False, f"near-depth support too small: {support_count}/{min_pixels}"
+
+        crop_area = float(max(1, (x1 - x0) * (y1 - y0)))
+        fill_ratio = float(support_count) / crop_area
+        min_fill = max(0.0, float(self.depth_yolo_min_fill_ratio))
+        if fill_ratio < min_fill:
+            return False, f"depth support fill {fill_ratio:.3f} < {min_fill:.3f}"
+
+        std_m = float(np.std(supported_depth)) if support_count > 1 else 0.0
+        max_std = max(self.box_max_depth_std_m, 0.12)
+        if std_m > max_std:
+            return False, f"depth support std {std_m:.3f} > {max_std:.3f}"
+
+        return True, (
+            f"depth support ok: pixels={support_count} fill={fill_ratio:.3f} "
+            f"near={near_depth:.3f} band={band:.3f} std={std_m:.3f}")
+
+    @staticmethod
+    def bbox_center_inside(inner, outer, margin_ratio=0.0):
+        ix, iy, iw, ih = [float(v) for v in inner[:4]]
+        ox, oy, ow, oh = [float(v) for v in outer[:4]]
+        cx = ix + 0.5 * max(0.0, iw)
+        cy = iy + 0.5 * max(0.0, ih)
+        mx = max(0.0, ow) * max(0.0, margin_ratio)
+        my = max(0.0, oh) * max(0.0, margin_ratio)
+        return (
+            ox - mx <= cx <= ox + max(0.0, ow) + mx and
+            oy - my <= cy <= oy + max(0.0, oh) + my
+        )
+
+    def depth_first_front_bbox_candidate(self, msg):
+        depth_bbox = self.depth_box_bbox(msg)
+
+        if not self.yolo_as_assist_only:
+            if depth_bbox is None:
+                self.throttled_waiting_status(
+                    "depth-first front bbox rejected: depth bbox unavailable")
+                return None
+            self.publish_status(
+                "depth-first front bbox accepted without YOLO assist: "
+                f"depth_bbox={self.format_bbox(depth_bbox)}")
+            return depth_bbox
+
+        yolo_msg = self.latest_yolo_image
+        yolo_age = time.monotonic() - self.latest_yolo_image_time
+        if yolo_msg is None or yolo_age > max(0.05, self.yolo_image_max_age_s):
+            if depth_bbox is None:
+                self.throttled_waiting_status(
+                    "depth-first front bbox rejected: depth bbox unavailable and YOLO assist image unavailable")
+                return None
+            self.publish_status(
+                "depth-first front bbox accepted: YOLO assist image unavailable "
+                f"age={yolo_age:.2f}s depth_bbox={self.format_bbox(depth_bbox)}")
+            return depth_bbox
+
+        yolo_bbox = self.yolo_bbox(yolo_msg, update_lock=False, emit_status=False)
+        if yolo_bbox is None:
+            if depth_bbox is None:
+                self.throttled_waiting_status(
+                    "depth-first front bbox rejected: depth bbox unavailable and YOLO assist found no valid box")
+                return None
+            depth_area_ratio = self.bbox_area_ratio(
+                depth_bbox,(0.0, 0.0, float(msg.width), float(msg.height))
+            )
+
+            if depth_area_ratio > 0.25:
+                self.throttled_waiting_status(
+                    "depth-first front bbox rejected: YOLO missing and depth bbox too large; "
+                    f"area_ratio={depth_area_ratio:.2f} depth_bbox={self.format_bbox(depth_bbox)}")
+                return None
+
+
+            self.publish_status(
+                "depth-first front bbox accepted: YOLO assist found no valid box; "
+                f"depth_bbox={self.format_bbox(depth_bbox)}")
+            return depth_bbox
+
+        scaled_yolo = self.scale_bbox(
+            yolo_bbox,
+            yolo_msg.width,
+            yolo_msg.height,
+            msg.width,
+            msg.height)
+        support_ok, support_reason = self.depth_support_in_bbox(msg, scaled_yolo)
+        if depth_bbox is None:
+            if support_ok:
+                self.publish_status(
+                    "depth-first front bbox accepted: YOLO bbox has depth support; "
+                    f"yolo_bbox_scaled={self.format_bbox(scaled_yolo)} {support_reason}")
+                return scaled_yolo
+            self.throttled_waiting_status(
+                "depth-first front bbox rejected: depth bbox unavailable; "
+                f"YOLO-only publish disabled; {support_reason}")
+            return None
+
+        iou = self.bbox_iou(depth_bbox, scaled_yolo)
+        center_inside = self.bbox_center_inside(depth_bbox, scaled_yolo, margin_ratio=0.20)
+        if iou < max(0.0, self.depth_yolo_iou_min) and not center_inside:
+            self.throttled_waiting_status(
+                "depth-first front bbox rejected: "
+                f"YOLO/depth IoU={iou:.2f} < {self.depth_yolo_iou_min:.2f}; "
+                f"depth_bbox={self.format_bbox(depth_bbox)} "
+                f"yolo_bbox_scaled={self.format_bbox(scaled_yolo)}")
+            return None
+        if not support_ok:
+            self.throttled_waiting_status(
+                "depth-first front bbox rejected: YOLO bbox failed depth support; "
+                f"{support_reason} depth_bbox={self.format_bbox(depth_bbox)} "
+                f"yolo_bbox_scaled={self.format_bbox(scaled_yolo)}")
+            return None
+
+        self.publish_status(
+            "depth-first front bbox accepted: "
+            f"YOLO/depth IoU={iou:.2f} center_inside={center_inside} "
+            f"depth_bbox={self.format_bbox(depth_bbox)} "
+            f"yolo_bbox_scaled={self.format_bbox(scaled_yolo)} {support_reason}")
+        return scaled_yolo
+
+    def yolo_bbox(self, msg, update_lock=True, emit_status=True):
         model = self.load_yolo_model()
         if model is None:
             return None
@@ -614,16 +855,19 @@ class AutoInitBbox(Node):
                 verbose=False,
             )
         except Exception as exc:
-            self.throttled_waiting_status(f"YOLO inference failed: {exc}")
+            if emit_status:
+                self.throttled_waiting_status(f"YOLO inference failed: {exc}")
             return None
 
         if not results:
-            self.throttled_waiting_status("YOLO returned no result")
+            if emit_status:
+                self.throttled_waiting_status("YOLO returned no result")
             return None
         result = results[0]
         boxes = getattr(result, "boxes", None)
         if boxes is None or len(boxes) == 0:
-            self.throttled_waiting_status("YOLO found no box")
+            if emit_status:
+                self.throttled_waiting_status("YOLO found no box")
             return None
 
         names = getattr(result, "names", {}) or {}
@@ -689,7 +933,7 @@ class AutoInitBbox(Node):
             confidence = float(box.conf[0].detach().cpu().item()) if box.conf is not None else 0.0
             min_accept_confidence = (
                 self.yolo_locked_min_accept_confidence
-                if self.yolo_lock_target and self.last_bbox is not None
+                if self.yolo_lock_target and update_lock and self.last_bbox is not None
                 else self.yolo_min_accept_confidence
             )
             if confidence < min_accept_confidence:
@@ -700,7 +944,12 @@ class AutoInitBbox(Node):
                 center_x - image_center_x,
                 center_y - image_center_y) / image_diag
             center_score = 1.0 - min(1.0, center_distance)
-            score = confidence * (0.65 + 0.35 * center_score)
+            area_score = min(1.0, area_ratio / max(0.01, self.max_bbox_area_ratio))
+            center_weight = max(0.0, self.yolo_center_score_weight)
+            area_weight = max(0.0, self.yolo_area_score_weight)
+            base_weight = max(0.0, 1.0 - center_weight - area_weight)
+            score = confidence * (
+                base_weight + center_weight * center_score + area_weight * area_score)
             candidate = (x0, y0, width, height, int(width * height), confidence, cls_name, score)
             candidates.append(candidate)
             if score > best_score:
@@ -712,15 +961,16 @@ class AutoInitBbox(Node):
                 f"{key}={value}" for key, value in rejected.items() if value)
             if not reject_text:
                 reject_text = "none"
-            self.throttled_waiting_status(
-                f"YOLO found {seen} box(es), all rejected: {reject_text}; "
-                f"limits area<={self.max_bbox_area_ratio:.2f} "
-                f"aspect=[{self.min_bbox_aspect_ratio:.2f},{self.max_bbox_aspect_ratio:.2f}] "
-                f"roi=x[{self.roi_min_x_ratio:.2f},{self.roi_max_x_ratio:.2f}] "
-                f"y[{self.roi_min_y_ratio:.2f},{self.roi_max_y_ratio:.2f}]")
+            if emit_status:
+                self.throttled_waiting_status(
+                    f"YOLO found {seen} box(es), all rejected: {reject_text}; "
+                    f"limits area<={self.max_bbox_area_ratio:.2f} "
+                    f"aspect=[{self.min_bbox_aspect_ratio:.2f},{self.max_bbox_aspect_ratio:.2f}] "
+                    f"roi=x[{self.roi_min_x_ratio:.2f},{self.roi_max_x_ratio:.2f}] "
+                    f"y[{self.roi_min_y_ratio:.2f},{self.roi_max_y_ratio:.2f}]")
             return None
 
-        if self.yolo_lock_target and self.last_bbox is not None:
+        if self.yolo_lock_target and update_lock and self.last_bbox is not None:
             locked_best = None
             locked_score = -1.0e9
             max_jump = max(0.01, self.yolo_max_center_jump_ratio)
@@ -747,18 +997,53 @@ class AutoInitBbox(Node):
                     locked_best = candidate
 
             if locked_best is None:
-                self.throttled_waiting_status(
-                    "YOLO target locked; no same-object box near last bbox")
-                return None
-            best = locked_best
+                self.yolo_lock_miss_count += 1
+                if (
+                    self.yolo_lock_reset_after_misses > 0
+                    and self.yolo_lock_miss_count >= self.yolo_lock_reset_after_misses
+                ):
+                    self.last_bbox = None
+                    self.anchor_bbox = None
+                    self.yolo_lock_miss_count = 0
+                    if emit_status:
+                        self.publish_status(
+                            "YOLO target lock reset after consecutive misses; accepting best current box")
+                else:
+                    if emit_status:
+                        self.throttled_waiting_status(
+                            "YOLO target locked; no same-object box near last bbox")
+                    return None
+            else:
+                self.yolo_lock_miss_count = 0
+                best = locked_best
+        else:
+            self.yolo_lock_miss_count = 0
 
         x, y, width, height, pixels, confidence, cls_name, _ = best
-        self.publish_status(
-            "YOLO box: class={} conf={:.2f} bbox=[{:.0f},{:.0f},{:.1f},{:.1f}]".format(
-                cls_name, confidence, x, y, width, height))
-        if self.anchor_bbox is None:
+        if emit_status:
+            self.publish_status(
+                "YOLO box: class={} conf={:.2f} bbox=[{:.0f},{:.0f},{:.1f},{:.1f}]".format(
+                    cls_name, confidence, x, y, width, height))
+        if update_lock and self.anchor_bbox is None:
             self.anchor_bbox = [float(x), float(y), float(width), float(height)]
         return int(round(x)), int(round(y)), float(width), float(height), pixels
+
+    @staticmethod
+    def format_bbox(bbox):
+        return "[{:.1f},{:.1f},{:.1f},{:.1f}]".format(
+            float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+
+    @staticmethod
+    def scale_bbox(bbox, from_width, from_height, to_width, to_height):
+        sx = float(to_width) / max(1.0, float(from_width))
+        sy = float(to_height) / max(1.0, float(from_height))
+        return (
+            float(bbox[0]) * sx,
+            float(bbox[1]) * sy,
+            float(bbox[2]) * sx,
+            float(bbox[3]) * sy,
+            int(max(1.0, float(bbox[2]) * sx) * max(1.0, float(bbox[3]) * sy)),
+        )
 
     @staticmethod
     def bbox_area_ratio(a, b):

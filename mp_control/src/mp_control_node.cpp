@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -118,12 +119,25 @@ public:
           cancelSequence("cancel requested");
         }
       });
+    close_range_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
+      close_range_ready_topic_, init_bbox_qos,
+      [this](const std_msgs::msg::Bool::ConstSharedPtr msg) { onCloseRangeReady(msg); });
+    if (!stable_object_topic_.empty()) {
+      stable_object_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
+        stable_object_topic_, default_qos,
+        [this](const geometry_msgs::msg::PointStamped::ConstSharedPtr msg) {
+          onStableObjectPoint(msg);
+        });
+    }
 
     twist_pub_ = create_publisher<geometry_msgs::msg::TwistStamped>(twist_topic_, default_qos);
     base_cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>(base_cmd_vel_topic_, default_qos);
     joint_trajectory_pub_ =
       create_publisher<trajectory_msgs::msg::JointTrajectory>(
       joint_trajectory_topic_, default_qos);
+    handoff_joint_trajectory_pub_ =
+      create_publisher<trajectory_msgs::msg::JointTrajectory>(
+      handoff_joint_trajectory_topic_, default_qos);
     status_pub_ = create_publisher<std_msgs::msg::String>(status_topic_, status_qos);
     cargo_event_pub_ = create_publisher<std_msgs::msg::String>(cargo_event_topic_, default_qos);
     cargo_current_id_pub_ =
@@ -136,6 +150,7 @@ public:
       create_publisher<std_msgs::msg::Bool>(base_hold_topic_, init_bbox_qos);
     gripper_client_ = rclcpp_action::create_client<GripperCommand>(this, gripper_action_name_);
     servo_start_client_ = create_client<Trigger>("/servo_node/start_servo");
+    servo_stop_client_ = create_client<Trigger>("/servo_node/stop_servo");
 
     if (auto_start_) {
       startSequence();
@@ -148,10 +163,10 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "mp_control started: bbox=%s depth=%s camera_info=%s eef_bbox=%s eef_camera_info=%s twist=%s joint_trajectory=%s target_frame=%s eef_frame=%s auto_start_on_bbox=%s eef_refinement=%s",
+      "mp_control started: bbox=%s depth=%s camera_info=%s eef_bbox=%s eef_camera_info=%s twist=%s joint_trajectory=%s handoff_joint_trajectory=%s target_frame=%s eef_frame=%s auto_start_on_bbox=%s eef_refinement=%s",
       bbox_topic_.c_str(), depth_topic_.c_str(), camera_info_topic_.c_str(),
       eef_bbox_topic_.c_str(), eef_camera_info_topic_.c_str(), twist_topic_.c_str(),
-      joint_trajectory_topic_.c_str(),
+      joint_trajectory_topic_.c_str(), handoff_joint_trajectory_topic_.c_str(),
       target_frame_.c_str(), end_effector_frame_.c_str(),
       auto_start_on_bbox_ ? "true" : "false",
       use_eef_refinement_ ? "true" : "false");
@@ -240,13 +255,44 @@ private:
   struct EefForwardJointProgress
   {
     bool available{false};
+    bool joint2_complete{false};
     bool joint3_complete{false};
     bool joint4_complete{true};
     bool complete{false};
+    double joint2_progress_rad{0.0};
+    double joint2_required_rad{0.0};
     double joint3_progress_rad{0.0};
     double joint3_required_rad{0.0};
     double joint4_error_rad{0.0};
     double joint4_target_rad{0.0};
+  };
+
+  struct PlanarIkPose
+  {
+    double x{0.0};
+    double z{0.0};
+    double pitch{0.0};
+  };
+
+  struct PlanarIkResult
+  {
+    bool success{false};
+    std::array<double, 4> controller_target{};
+    PlanarIkPose target_pose;
+    PlanarIkPose solved_pose;
+    double error_norm{std::numeric_limits<double>::infinity()};
+    int iterations{0};
+    std::string reason;
+  };
+
+  struct DepthStats
+  {
+    double depth_m{0.0};
+    double fill_ratio{0.0};
+    double std_m{0.0};
+    int sample_count{0};
+    int total_count{0};
+    std::string source;
   };
 
   void readParameters()
@@ -258,20 +304,22 @@ private:
     depth_topic_ = declare_parameter<std::string>("depth_topic", "/camera/depth/image_raw");
     camera_info_topic_ = declare_parameter<std::string>("camera_info_topic", "/camera/color/camera_info");
     eef_camera_info_topic_ = declare_parameter<std::string>("eef_camera_info_topic", "/eef_camera/camera_info");
-    eef_auto_init_enable_topic_ =
+    eef_auto_init_enable_topic_ = 
       declare_parameter<std::string>("eef_auto_init_enable_topic", "/target/eef_auto_init_enable");
 	    base_hold_topic_ = declare_parameter<std::string>("base_hold_topic", "/target/base_hold");
+    close_range_ready_topic_ = declare_parameter<std::string>("close_range_ready_topic", "/target/close_range_ready");
+    stable_object_topic_ =
+      declare_parameter<std::string>("stable_object_topic", "/target/object_in_base");
 	    twist_topic_ = declare_parameter<std::string>("twist_topic", "/servo_node/delta_twist_cmds");
 	    base_cmd_vel_topic_ = declare_parameter<std::string>("base_cmd_vel_topic", "/cmd_vel");
 	    joint_state_topic_ = declare_parameter<std::string>("joint_state_topic", "/joint_states");
-	    joint_trajectory_topic_ =
-	      declare_parameter<std::string>("joint_trajectory_topic", "/arm_controller/joint_trajectory");
+	    joint_trajectory_topic_ = declare_parameter<std::string>("joint_trajectory_topic", "/arm_controller/joint_trajectory");
+    handoff_joint_trajectory_topic_ = declare_parameter<std::string>("handoff_joint_trajectory_topic", "/arm_controller/joint_trajectory");
 	    start_topic_ = declare_parameter<std::string>("start_topic", "/mp_control/start");
     cancel_topic_ = declare_parameter<std::string>("cancel_topic", "/mp_control/cancel");
     status_topic_ = declare_parameter<std::string>("status_topic", "/mp_control/status");
     cargo_event_topic_ = declare_parameter<std::string>("cargo_event_topic", "/cargo/events");
-    cargo_current_id_topic_ =
-      declare_parameter<std::string>("cargo_current_id_topic", "/cargo/current_id");
+    cargo_current_id_topic_ = declare_parameter<std::string>("cargo_current_id_topic", "/cargo/current_id");
     cargo_id_prefix_ = declare_parameter<std::string>("cargo_id_prefix", "PKG");
     cargo_sequence_next_ = declare_parameter<int>("cargo_sequence_start", 1);
     gripper_action_name_ = declare_parameter<std::string>("gripper_action_name", "/gripper_controller/gripper_cmd");
@@ -280,119 +328,88 @@ private:
     joint4_pose_frame_ = declare_parameter<std::string>("joint4_pose_frame", "link5");
     gripper_pose_frame_ = declare_parameter<std::string>("gripper_pose_frame", end_effector_frame_);
     camera_frame_override_ = declare_parameter<std::string>("camera_frame_override", "");
-    eef_camera_frame_override_ =
-      declare_parameter<std::string>("eef_camera_frame_override", "eef_usb_camera_optical_frame");
-    allow_eef_camera_info_fallback_ =
-      declare_parameter<bool>("allow_eef_camera_info_fallback", true);
-    eef_camera_fallback_width_px_ =
-      declare_parameter<int>("eef_camera_fallback_width_px", 640);
-    eef_camera_fallback_height_px_ =
-      declare_parameter<int>("eef_camera_fallback_height_px", 480);
+    eef_camera_frame_override_ = declare_parameter<std::string>("eef_camera_frame_override", "eef_usb_camera_optical_frame");
+    allow_eef_camera_info_fallback_ = declare_parameter<bool>("allow_eef_camera_info_fallback", true);
+    eef_camera_fallback_width_px_ = declare_parameter<int>("eef_camera_fallback_width_px", 640);
+    eef_camera_fallback_height_px_ = declare_parameter<int>("eef_camera_fallback_height_px", 480);
     eef_camera_fallback_fx_ = declare_parameter<double>("eef_camera_fallback_fx", 554.0);
     eef_camera_fallback_fy_ = declare_parameter<double>("eef_camera_fallback_fy", 554.0);
 
     auto_start_ = declare_parameter<bool>("auto_start", false);
     auto_start_on_bbox_ = declare_parameter<bool>("auto_start_on_bbox", false);
-    use_fallback_bbox_for_control_ =
-      declare_parameter<bool>("use_fallback_bbox_for_control", false);
+    use_fallback_bbox_for_control_ = declare_parameter<bool>("use_fallback_bbox_for_control", false);
     start_servo_on_start_ = declare_parameter<bool>("start_servo_on_start", true);
     open_gripper_on_start_ = declare_parameter<bool>("open_gripper_on_start", true);
     close_gripper_on_arrival_ = declare_parameter<bool>("close_gripper_on_arrival", true);
-    require_visual_grasp_confirmation_ =
-      declare_parameter<bool>("require_visual_grasp_confirmation", true);
+    require_visual_grasp_confirmation_ = declare_parameter<bool>("require_visual_grasp_confirmation", true);
     use_eef_refinement_ = declare_parameter<bool>("use_eef_refinement", true);
     wait_for_base_approach_ = declare_parameter<bool>("wait_for_base_approach", false);
-    auto_init_eef_tracker_from_object_ =
-      declare_parameter<bool>("auto_init_eef_tracker_from_object", true);
-    use_depthless_triangulation_ =
-      declare_parameter<bool>("use_depthless_triangulation", false);
-	    use_color_triangulation_after_min_depth_ =
-	      declare_parameter<bool>("use_color_triangulation_after_min_depth", false);
+    auto_init_eef_tracker_from_object_ = declare_parameter<bool>("auto_init_eef_tracker_from_object", true);
+    use_depthless_triangulation_ = declare_parameter<bool>("use_depthless_triangulation", false);
+	    use_color_triangulation_after_min_depth_ = declare_parameter<bool>("use_color_triangulation_after_min_depth", false);
+    require_close_range_ready_for_pregrasp_ = declare_parameter<bool>("require_close_range_ready_for_pregrasp", true);
 	    use_joint_pregrasp_ = declare_parameter<bool>("use_joint_pregrasp", true);
 	    command_rate_hz_ = declare_parameter<double>("command_rate_hz", 20.0);
     max_target_age_s_ = declare_parameter<double>("max_target_age_s", 0.6);
+    close_range_ready_max_age_s_ = declare_parameter<double>("close_range_ready_max_age_s", max_target_age_s_);
     linear_gain_ = declare_parameter<double>("linear_gain", 0.9);
     max_linear_speed_ = declare_parameter<double>("max_linear_speed", 0.025);
     position_tolerance_m_ = declare_parameter<double>("position_tolerance_m", 0.035);
     close_after_stable_cycles_ = declare_parameter<int>("close_after_stable_cycles", 8);
-    grasp_completion_front_max_age_s_ =
-      declare_parameter<double>("grasp_completion_front_max_age_s", max_target_age_s_);
-    grasp_completion_eef_lost_timeout_s_ =
-      declare_parameter<double>("grasp_completion_eef_lost_timeout_s", max_target_age_s_);
+    grasp_completion_front_max_age_s_ = declare_parameter<double>("grasp_completion_front_max_age_s", max_target_age_s_);
+    grasp_completion_eef_lost_timeout_s_ = declare_parameter<double>("grasp_completion_eef_lost_timeout_s", max_target_age_s_);
     depth_roi_radius_px_ = declare_parameter<int>("depth_roi_radius_px", 5);
     depth_unit_scale_ = declare_parameter<double>("depth_unit_scale", 0.001);
     min_valid_depth_m_ = declare_parameter<double>("min_valid_depth_m", 0.12);
     max_valid_depth_m_ = declare_parameter<double>("max_valid_depth_m", 1.2);
+    depth_std_max_m_ = declare_parameter<double>("depth_std_max_m", 0.08);
+    depth_min_fill_ratio_ = declare_parameter<double>("depth_min_fill_ratio", 0.25);
+    depth_jump_limit_m_ = declare_parameter<double>("depth_jump_limit_m", 0.10);
+    stable_depth_frames_ = declare_parameter<int>("stable_depth_frames", 3);
+    min_depth_samples_ = declare_parameter<int>("min_depth_samples", 30);
     grasp_offset_x_ = declare_parameter<double>("grasp_offset_x", 0.0);
     grasp_offset_y_ = declare_parameter<double>("grasp_offset_y", 0.0);
     grasp_offset_z_ = declare_parameter<double>("grasp_offset_z", 0.0);
     eef_refinement_switch_distance_m_ = declare_parameter<double>("eef_refinement_switch_distance_m", 0.12);
-    eef_refinement_start_depth_m_ =
-      declare_parameter<double>("eef_refinement_start_depth_m", min_valid_depth_m_);
-    eef_yolo_pre_enable_depth_m_ =
-      declare_parameter<double>("eef_yolo_pre_enable_depth_m", eef_refinement_start_depth_m_);
-    min_depth_handoff_margin_m_ =
-      declare_parameter<double>("min_depth_handoff_margin_m", 0.02);
-    min_depth_handoff_bbox_area_ratio_ =
-      declare_parameter<double>("min_depth_handoff_bbox_area_ratio", 0.30);
-    min_depth_handoff_bbox_height_ratio_ =
-      declare_parameter<double>("min_depth_handoff_bbox_height_ratio", 0.75);
-    eef_refinement_start_object_x_m_ =
-      declare_parameter<double>("eef_refinement_start_object_x_m", 0.50);
+    eef_refinement_start_depth_m_ = declare_parameter<double>("eef_refinement_start_depth_m", min_valid_depth_m_);
+    eef_yolo_pre_enable_depth_m_ = declare_parameter<double>("eef_yolo_pre_enable_depth_m", eef_refinement_start_depth_m_);
+    min_depth_handoff_margin_m_ = declare_parameter<double>("min_depth_handoff_margin_m", 0.02);
+    min_depth_handoff_bbox_area_ratio_ = declare_parameter<double>("min_depth_handoff_bbox_area_ratio", 0.30);
+    min_depth_handoff_bbox_height_ratio_ = declare_parameter<double>("min_depth_handoff_bbox_height_ratio", 0.75);
+    eef_refinement_start_object_x_m_ = declare_parameter<double>("eef_refinement_start_object_x_m", 0.50);
     arm_start_max_error_m_ = declare_parameter<double>("arm_start_max_error_m", 0.40);
     arm_start_max_object_x_m_ = declare_parameter<double>("arm_start_max_object_x_m", 0.60);
     object_height_m_ = declare_parameter<double>("object_height_m", 0.10);
     eef_init_bbox_min_size_px_ = declare_parameter<double>("eef_init_bbox_min_size_px", 32.0);
     eef_init_bbox_max_size_px_ = declare_parameter<double>("eef_init_bbox_max_size_px", 180.0);
     eef_init_bbox_padding_scale_ = declare_parameter<double>("eef_init_bbox_padding_scale", 1.6);
-    eef_init_bbox_republish_period_s_ =
-      declare_parameter<double>("eef_init_bbox_republish_period_s", 0.5);
+    eef_init_bbox_republish_period_s_ = declare_parameter<double>("eef_init_bbox_republish_period_s", 0.5);
     eef_final_depth_m_ = declare_parameter<double>("eef_final_depth_m", 0.08);
     object_pregrasp_standoff_m_ = declare_parameter<double>("object_pregrasp_standoff_m", 0.08);
     object_pregrasp_min_z_m_ = declare_parameter<double>("object_pregrasp_min_z_m", 0.50);
-    object_pregrasp_lower_standoff_m_ =
-      declare_parameter<double>("object_pregrasp_lower_standoff_m", 0.02);
-    object_pregrasp_min_lower_z_m_ =
-      declare_parameter<double>("object_pregrasp_min_lower_z_m", 0.12);
-	    object_pregrasp_enable_lowering_ =
-	      declare_parameter<bool>("object_pregrasp_enable_lowering", false);
-	    joint_pregrasp_ready_positions_ =
-	      declare_parameter<std::vector<double>>(
-	      "pregrasp_ready_joint_positions", std::vector<double>{0.0, 0.65, -0.85, -1.20});
-	    joint_pregrasp_preserve_gripper_roll_ =
-	      declare_parameter<bool>("pregrasp_preserve_gripper_roll", true);
-	    pregrasp_roll_joint2_weight_ =
-	      declare_parameter<double>("pregrasp_roll_joint2_weight", 1.0);
-	    pregrasp_roll_joint3_weight_ =
-	      declare_parameter<double>("pregrasp_roll_joint3_weight", 1.0);
-	    pregrasp_roll_joint4_weight_ =
-	      declare_parameter<double>("pregrasp_roll_joint4_weight", 1.0);
-	    joint_pregrasp_reverse_joint3_delta_ =
-	      declare_parameter<bool>("pregrasp_reverse_joint3_delta", true);
-	    joint_pregrasp_hold_current_duration_s_ =
-	      declare_parameter<double>("pregrasp_hold_current_duration_s", 0.0);
-	    joint_pregrasp_move_duration_s_ =
-	      declare_parameter<double>("pregrasp_move_duration_s", 1.2);
-	    joint_pregrasp_joint3_lead_enabled_ =
-	      declare_parameter<bool>("pregrasp_joint3_lead_enabled", false);
-	    joint_pregrasp_joint3_lead_duration_ratio_ =
-	      declare_parameter<double>("pregrasp_joint3_lead_duration_ratio", 0.45);
-	    joint_pregrasp_joint3_lead_fraction_ =
-	      declare_parameter<double>("pregrasp_joint3_lead_fraction", 1.0);
-	    joint_pregrasp_sync_steps_ =
-	      declare_parameter<int>("pregrasp_sync_steps", 1);
-	    joint_pregrasp_settle_s_ =
-	      declare_parameter<double>("pregrasp_settle_s", 0.5);
-	    joint_pregrasp_tolerance_rad_ =
-	      declare_parameter<double>("pregrasp_joint_tolerance_rad", 0.04);
-	    joint_pregrasp_republish_period_s_ =
-	      declare_parameter<double>("pregrasp_republish_period_s", 1.0);
-	    joint_pregrasp_min_positions_ =
-	      declare_parameter<std::vector<double>>(
-	      "pregrasp_joint_min_positions", std::vector<double>{-3.14, -1.79, -0.94, -1.79});
-	    joint_pregrasp_max_positions_ =
-	      declare_parameter<std::vector<double>>(
-	      "pregrasp_joint_max_positions", std::vector<double>{3.14, 1.57, 1.38, 2.04});
+    object_pregrasp_lower_standoff_m_ = declare_parameter<double>("object_pregrasp_lower_standoff_m", 0.02);
+    object_pregrasp_min_lower_z_m_ = declare_parameter<double>("object_pregrasp_min_lower_z_m", 0.12);
+	    object_pregrasp_enable_lowering_ = declare_parameter<bool>("object_pregrasp_enable_lowering", false);
+	    joint_pregrasp_ready_positions_ = declare_parameter<std::vector<double>>("pregrasp_ready_joint_positions", std::vector<double>{0.0, 0.65, -0.85, -1.20});
+	    joint_pregrasp_preserve_gripper_roll_ = declare_parameter<bool>("pregrasp_preserve_gripper_roll", true);
+	    pregrasp_roll_joint2_weight_ = declare_parameter<double>("pregrasp_roll_joint2_weight", 1.0);
+	    pregrasp_roll_joint3_weight_ = declare_parameter<double>("pregrasp_roll_joint3_weight", 1.0);
+	    pregrasp_roll_joint4_weight_ = declare_parameter<double>("pregrasp_roll_joint4_weight", 1.0);
+	    joint_pregrasp_reverse_joint3_delta_ = declare_parameter<bool>("pregrasp_reverse_joint3_delta", true);
+	    joint_pregrasp_hold_current_duration_s_ = declare_parameter<double>("pregrasp_hold_current_duration_s", 0.0);
+	    joint_pregrasp_move_duration_s_ = declare_parameter<double>("pregrasp_move_duration_s", 1.2);
+	    joint_pregrasp_joint3_lead_enabled_ = declare_parameter<bool>("pregrasp_joint3_lead_enabled", false);
+	    joint_pregrasp_joint3_lead_duration_ratio_ = declare_parameter<double>("pregrasp_joint3_lead_duration_ratio", 0.45);
+	    joint_pregrasp_joint3_lead_fraction_ = declare_parameter<double>("pregrasp_joint3_lead_fraction", 1.0);
+	    joint_pregrasp_sync_steps_ = declare_parameter<int>("pregrasp_sync_steps", 1);
+	    joint_pregrasp_settle_s_ = declare_parameter<double>("pregrasp_settle_s", 0.5);
+	    joint_pregrasp_tolerance_rad_ = declare_parameter<double>("pregrasp_joint_tolerance_rad", 0.04);
+	    joint_pregrasp_republish_period_s_ = declare_parameter<double>("pregrasp_republish_period_s", 1.0);
+      joint_pregrasp_joint2_max_step_rad_ = declare_parameter<double>("pregrasp_joint2_max_step_rad", 0.05);
+	    joint_pregrasp_joint3_max_step_rad_ = declare_parameter<double>("pregrasp_joint3_max_step_rad", 0.06);
+      joint_pregrasp_joint4_max_step_rad_ = declare_parameter<double>("pregrasp_joint4_max_step_rad", 0.04);
+	    joint_pregrasp_min_positions_ = declare_parameter<std::vector<double>>("pregrasp_joint_min_positions", std::vector<double>{-3.14, -1.79, -0.94, -1.79});
+	    joint_pregrasp_max_positions_ = declare_parameter<std::vector<double>>("pregrasp_joint_max_positions", std::vector<double>{3.14, 1.57, 1.38, 2.04});
 	    eef_center_tolerance_px_ = declare_parameter<double>("eef_center_tolerance_px", 18.0);
     eef_close_tolerance_px_ = declare_parameter<double>("eef_close_tolerance_px", eef_center_tolerance_px_);
     eef_depth_tolerance_m_ = declare_parameter<double>("eef_depth_tolerance_m", 0.018);
@@ -407,137 +424,116 @@ private:
     eef_target_yaw_rad_ = declare_parameter<double>("eef_target_yaw_rad", 0.0);
     eef_rpy_tolerance_rad_ = declare_parameter<double>("eef_rpy_tolerance_rad", 0.12);
     eef_rpy_gain_ = declare_parameter<double>("eef_rpy_gain", 0.8);
-    eef_refine_max_angular_speed_ =
-      declare_parameter<double>("eef_refine_max_angular_speed", 0.25);
+    eef_refine_max_angular_speed_ = declare_parameter<double>("eef_refine_max_angular_speed", 0.25);
     eef_forward_after_align_ = declare_parameter<bool>("eef_forward_after_align", true);
     eef_forward_distance_m_ = declare_parameter<double>("eef_forward_distance_m", 0.05);
     eef_forward_speed_mps_ = declare_parameter<double>("eef_forward_speed_mps", 0.012);
-    eef_forward_fixed_duration_s_ =
-      declare_parameter<double>("eef_forward_fixed_duration_s", 0.0);
-    eef_forward_gate_timeout_s_ =
-      declare_parameter<double>("eef_forward_gate_timeout_s", 8.0);
-    eef_forward_start_tolerance_px_ =
-      declare_parameter<double>("eef_forward_start_tolerance_px", eef_close_tolerance_px_);
-    eef_forward_use_joint_nudge_ =
-      declare_parameter<bool>("eef_forward_use_joint_nudge", false);
-    eef_forward_joint2_delta_rad_ =
-      declare_parameter<double>("eef_forward_joint2_delta_rad", 0.025);
-    eef_forward_joint3_delta_rad_ =
-      declare_parameter<double>("eef_forward_joint3_delta_rad", -0.035);
-    eef_forward_joint_nudge_duration_s_ =
-      declare_parameter<double>("eef_forward_joint_nudge_duration_s", 0.75);
-    eef_forward_joint_nudge_period_s_ =
-      declare_parameter<double>("eef_forward_joint_nudge_period_s", 0.80);
-    eef_forward_joint3_first_duration_ratio_ =
-      declare_parameter<double>("eef_forward_joint3_first_duration_ratio", 0.65);
-    eef_forward_joint4_after_joint3_complete_ =
-      declare_parameter<bool>("eef_forward_joint4_after_joint3_complete", true);
-    eef_forward_joint3_complete_delta_rad_ =
-      declare_parameter<double>("eef_forward_joint3_complete_delta_rad", 0.14);
-    eef_forward_joint3_complete_tolerance_rad_ =
-      declare_parameter<double>("eef_forward_joint3_complete_tolerance_rad", 0.015);
-    eef_forward_joint4_finish_tolerance_rad_ =
-      declare_parameter<double>("eef_forward_joint4_finish_tolerance_rad", 0.015);
-    eef_forward_roll_joint2_weight_ =
-      declare_parameter<double>("eef_forward_roll_joint2_weight", 0.0);
-    eef_forward_roll_joint3_weight_ =
-      declare_parameter<double>("eef_forward_roll_joint3_weight", 1.0);
-    eef_forward_roll_joint4_weight_ =
-      declare_parameter<double>("eef_forward_roll_joint4_weight", 1.0);
-    eef_forward_joint4_rpy_roll_gain_ =
-      declare_parameter<double>("eef_forward_joint4_rpy_roll_gain", 0.0);
-    eef_forward_joint4_rpy_roll_max_delta_rad_ =
-      declare_parameter<double>("eef_forward_joint4_rpy_roll_max_delta_rad", 0.0);
-    eef_forward_joint4_max_delta_rad_ =
-      declare_parameter<double>("eef_forward_joint4_max_delta_rad", 0.0);
-    eef_forward_joint4_ground_parallel_limit_rad_ =
-      declare_parameter<double>("eef_forward_joint4_ground_parallel_limit_rad", -1.05);
-    eef_forward_joint4_ground_limit_tolerance_rad_ =
-      declare_parameter<double>("eef_forward_joint4_ground_limit_tolerance_rad", 0.01);
-    eef_forward_joint4_down_positive_ =
-      declare_parameter<bool>("eef_forward_joint4_down_positive", true);
-    gripper_down_joint4_offset_rad_ =
-      declare_parameter<double>("gripper_down_joint4_offset_rad", 0.0);
-    close_on_front_bbox_shrink_ =
-      declare_parameter<bool>("close_on_front_bbox_shrink", false);
-    front_bbox_close_area_ratio_ =
-      declare_parameter<double>("front_bbox_close_area_ratio", 0.60);
-    close_on_eef_bbox_shrink_ =
-      declare_parameter<bool>("close_on_eef_bbox_shrink", false);
-    eef_bbox_close_area_ratio_ =
-      declare_parameter<double>("eef_bbox_close_area_ratio", 0.60);
-    eef_forward_min_advance_before_close_m_ =
-      declare_parameter<double>("eef_forward_min_advance_before_close_m", 0.025);
-    close_after_full_eef_forward_extension_ =
-      declare_parameter<bool>("close_after_full_eef_forward_extension", false);
+    eef_forward_fixed_duration_s_ = declare_parameter<double>("eef_forward_fixed_duration_s", 0.0);
+    eef_forward_gate_timeout_s_ = declare_parameter<double>("eef_forward_gate_timeout_s", 8.0);
+    eef_forward_start_tolerance_px_ = declare_parameter<double>("eef_forward_start_tolerance_px", eef_close_tolerance_px_);
+    eef_forward_use_joint_nudge_ = declare_parameter<bool>("eef_forward_use_joint_nudge", false);
+    eef_forward_joint2_delta_rad_ = declare_parameter<double>("eef_forward_joint2_delta_rad", 0.025);
+    eef_forward_joint3_delta_rad_ = declare_parameter<double>("eef_forward_joint3_delta_rad", -0.035);
+    eef_forward_joint_nudge_duration_s_ = declare_parameter<double>("eef_forward_joint_nudge_duration_s", 0.75);
+    eef_forward_joint_nudge_period_s_ = declare_parameter<double>("eef_forward_joint_nudge_period_s", 0.80);
+    eef_forward_joint3_first_duration_ratio_ = declare_parameter<double>("eef_forward_joint3_first_duration_ratio", 0.65);
+    eef_forward_joint4_after_joint3_complete_ = declare_parameter<bool>("eef_forward_joint4_after_joint3_complete", true);
+    eef_forward_joint3_complete_delta_rad_ = declare_parameter<double>("eef_forward_joint3_complete_delta_rad", 0.14);
+    eef_forward_joint3_complete_tolerance_rad_ = declare_parameter<double>("eef_forward_joint3_complete_tolerance_rad", 0.015);
+    eef_forward_joint4_finish_tolerance_rad_ = declare_parameter<double>("eef_forward_joint4_finish_tolerance_rad", 0.015);
+    eef_forward_use_bezier_ik_ = declare_parameter<bool>("eef_forward_use_bezier_ik", true);
+    eef_forward_use_analytic_ik_ = declare_parameter<bool>("eef_forward_use_analytic_ik", true);
+    eef_forward_ik_link2_x_m_ = declare_parameter<double>("eef_forward_ik_link2_x_m", 0.024);
+    eef_forward_ik_link2_z_m_ = declare_parameter<double>("eef_forward_ik_link2_z_m", 0.128);
+    eef_forward_ik_link3_m_ = declare_parameter<double>("eef_forward_ik_link3_m", 0.124);
+    eef_forward_ik_tool_m_ = declare_parameter<double>("eef_forward_ik_tool_m", 0.126);
+    eef_forward_ik_pitch_weight_ = declare_parameter<double>("eef_forward_ik_pitch_weight", 0.35);
+    eef_forward_ik_damping_ = declare_parameter<double>("eef_forward_ik_damping", 0.03);
+    eef_forward_ik_iterations_ = declare_parameter<int>("eef_forward_ik_iterations", 16);
+    eef_forward_bezier_total_duration_s_ = declare_parameter<double>("eef_forward_bezier_total_duration_s", 5.0);
+    eef_forward_bezier_progress_step_ = declare_parameter<double>("eef_forward_bezier_progress_step", 0.08);
+    eef_forward_bezier_joint2_total_delta_rad_ =
+      declare_parameter<double>("eef_forward_bezier_joint2_total_delta_rad", std::abs(eef_forward_joint2_delta_rad_) * 5.0);
+    eef_forward_bezier_joint3_total_delta_rad_ =
+      declare_parameter<double>(
+      "eef_forward_bezier_joint3_total_delta_rad",
+      eef_forward_joint3_complete_delta_rad_);
+    eef_forward_bezier_joint2_max_step_rad_ =
+      declare_parameter<double>(
+      "eef_forward_bezier_joint2_max_step_rad",
+      std::max(0.005, std::abs(eef_forward_joint2_delta_rad_)));
+    eef_forward_bezier_joint3_max_step_rad_ =
+      declare_parameter<double>(
+      "eef_forward_bezier_joint3_max_step_rad",
+      std::max(0.005, std::min(0.020, std::abs(eef_forward_joint3_delta_rad_))));
+    eef_forward_bezier_joint4_max_step_rad_ =
+      declare_parameter<double>(
+      "eef_forward_bezier_joint4_max_step_rad",
+      std::max(0.0, eef_forward_joint4_max_delta_rad_));
+    eef_forward_bezier_preserve_roll_ = declare_parameter<bool>("eef_forward_bezier_preserve_roll", true);
+    eef_forward_roll_joint2_weight_ = declare_parameter<double>("eef_forward_roll_joint2_weight", 0.0);
+    eef_forward_roll_joint3_weight_ = declare_parameter<double>("eef_forward_roll_joint3_weight", 1.0);
+    eef_forward_roll_joint4_weight_ = declare_parameter<double>("eef_forward_roll_joint4_weight", 1.0);
+    eef_forward_joint4_rpy_roll_gain_ = declare_parameter<double>("eef_forward_joint4_rpy_roll_gain", 0.0);
+    eef_forward_joint4_rpy_roll_max_delta_rad_ = declare_parameter<double>("eef_forward_joint4_rpy_roll_max_delta_rad", 0.0);
+    eef_forward_joint4_max_delta_rad_ = declare_parameter<double>("eef_forward_joint4_max_delta_rad", 0.0);
+    eef_forward_joint4_ground_parallel_limit_rad_ = declare_parameter<double>("eef_forward_joint4_ground_parallel_limit_rad", -1.05);
+    eef_forward_joint4_ground_limit_tolerance_rad_ = declare_parameter<double>("eef_forward_joint4_ground_limit_tolerance_rad", 0.01);
+    eef_forward_joint4_down_positive_ = declare_parameter<bool>("eef_forward_joint4_down_positive", true);
+    gripper_down_joint4_offset_rad_ = declare_parameter<double>("gripper_down_joint4_offset_rad", 0.0);
+    close_on_front_bbox_shrink_ = declare_parameter<bool>("close_on_front_bbox_shrink", false);
+    front_bbox_close_area_ratio_ = declare_parameter<double>("front_bbox_close_area_ratio", 0.60);
+    close_on_eef_bbox_shrink_ = declare_parameter<bool>("close_on_eef_bbox_shrink", false);
+    eef_bbox_close_area_ratio_ = declare_parameter<double>("eef_bbox_close_area_ratio", 0.60);
+    eef_forward_min_advance_before_close_m_ = declare_parameter<double>("eef_forward_min_advance_before_close_m", 0.025);
+    close_after_full_eef_forward_extension_ = declare_parameter<bool>("close_after_full_eef_forward_extension", false);
     handoff_after_grasp_ = declare_parameter<bool>("handoff_after_grasp", false);
-    handoff_lift_joint2_delta_rad_ =
-      declare_parameter<double>("handoff_lift_joint2_delta_rad", 0.25);
-    handoff_place_joint2_delta_rad_ =
-      declare_parameter<double>("handoff_place_joint2_delta_rad", -0.20);
-    handoff_joint_move_duration_s_ =
-      declare_parameter<double>("handoff_joint_move_duration_s", 1.0);
-    handoff_joint_settle_s_ =
-      declare_parameter<double>("handoff_joint_settle_s", 0.4);
-    handoff_republish_period_s_ =
-      declare_parameter<double>("handoff_republish_period_s", 0.25);
-    handoff_rotate_angle_rad_ =
-      declare_parameter<double>("handoff_rotate_angle_rad", 3.14159265358979323846);
-    handoff_rotate_angular_speed_rad_s_ =
-      declare_parameter<double>("handoff_rotate_angular_speed_rad_s", 0.45);
-    handoff_release_settle_s_ =
-      declare_parameter<double>("handoff_release_settle_s", 0.5);
-    handoff_stay_joint_positions_ =
-      declare_parameter<std::vector<double>>(
-      "handoff_stay_joint_positions",
-      std::vector<double>{0.104311, 0.027612, -0.001534, -1.638291});
+    handoff_grasp_settle_s_ = declare_parameter<double>("handoff_grasp_settle_s", 0.5);
+    handoff_lift_joint2_delta_rad_ = declare_parameter<double>("handoff_lift_joint2_delta_rad", 0.25);
+    handoff_place_joint2_delta_rad_ = declare_parameter<double>("handoff_place_joint2_delta_rad", -0.20);
+    handoff_joint_move_duration_s_ = declare_parameter<double>("handoff_joint_move_duration_s", 1.0);
+    handoff_joint_settle_s_ = declare_parameter<double>("handoff_joint_settle_s", 0.4);
+    handoff_republish_period_s_ = declare_parameter<double>("handoff_republish_period_s", 0.25);
+    handoff_rotate_angle_rad_ = declare_parameter<double>("handoff_rotate_angle_rad", 3.14159265358979323846);
+    handoff_center_joint1_before_rotate_ = declare_parameter<bool>("handoff_center_joint1_before_rotate", true);
+    handoff_joint1_center_target_rad_ = declare_parameter<double>("handoff_joint1_center_target_rad", 0.0);
+    handoff_joint1_center_tolerance_rad_ = declare_parameter<double>("handoff_joint1_center_tolerance_rad", 0.03);
+    handoff_rotate_angular_speed_rad_s_ = declare_parameter<double>("handoff_rotate_angular_speed_rad_s", 0.45);
+    handoff_release_settle_s_ = declare_parameter<double>("handoff_release_settle_s", 0.5);
+    handoff_lift_duration_s_ = declare_parameter<double>("handoff_lift_duration_s", 1.0);
+    handoff_stay_joint_positions_ = declare_parameter<std::vector<double>>("handoff_stay_joint_positions", std::vector<double>{0.104311, 0.027612, -0.001534, -1.638291});
     triangulation_extend_x_m_ = declare_parameter<double>("triangulation_extend_x_m", 0.25);
     triangulation_extend_y_m_ = declare_parameter<double>("triangulation_extend_y_m", 0.0);
     triangulation_extend_z_m_ = declare_parameter<double>("triangulation_extend_z_m", 0.12);
-    triangulation_extend_tolerance_m_ =
-      declare_parameter<double>("triangulation_extend_tolerance_m", 0.025);
+    triangulation_extend_tolerance_m_ = declare_parameter<double>("triangulation_extend_tolerance_m", 0.025);
     triangulation_extend_gain_ = declare_parameter<double>("triangulation_extend_gain", 0.7);
-    triangulation_extend_max_speed_ =
-      declare_parameter<double>("triangulation_extend_max_speed", 0.015);
+    triangulation_extend_max_speed_ = declare_parameter<double>("triangulation_extend_max_speed", 0.015);
     triangulation_min_range_m_ = declare_parameter<double>("triangulation_min_range_m", 0.06);
     triangulation_max_range_m_ = declare_parameter<double>("triangulation_max_range_m", 1.0);
-    triangulation_max_ray_gap_m_ = declare_parameter<double>("triangulation_max_ray_gap_m", 0.08);
-    use_eef_front_camera_extrinsic_override_ =
-      declare_parameter<bool>("use_eef_front_camera_extrinsic_override", false);
-    eef_front_camera_offset_x_m_ =
-      declare_parameter<double>("eef_front_camera_offset_x_m", 0.0);
-    eef_front_camera_offset_y_m_ =
-      declare_parameter<double>("eef_front_camera_offset_y_m", 0.0);
-    eef_front_camera_offset_z_m_ =
-      declare_parameter<double>("eef_front_camera_offset_z_m", 0.0);
-    color_triangulation_base_stop_object_x_m_ =
-      declare_parameter<double>("color_triangulation_base_stop_object_x_m", 0.30);
-    color_triangulation_min_object_x_m_ =
-      declare_parameter<double>("color_triangulation_min_object_x_m", 0.05);
+    triangulation_max_ray_gap_m_ = declare_parameter<double>("triangulation_max_ray_gap_m", 0.10);
+    use_eef_front_camera_extrinsic_override_ = declare_parameter<bool>("use_eef_front_camera_extrinsic_override", false);
+    eef_front_camera_offset_x_m_ = declare_parameter<double>("eef_front_camera_offset_x_m", 0.0);
+    eef_front_camera_offset_y_m_ = declare_parameter<double>("eef_front_camera_offset_y_m", 0.0);
+    eef_front_camera_offset_z_m_ = declare_parameter<double>("eef_front_camera_offset_z_m", 0.0);
+    color_triangulation_base_stop_object_x_m_ = declare_parameter<double>("color_triangulation_base_stop_object_x_m", 0.30);
+    color_triangulation_min_object_x_m_ = declare_parameter<double>("color_triangulation_min_object_x_m", 0.05);
     gripper_open_position_ = declare_parameter<double>("gripper_open_position", 0.025);
     gripper_close_position_ = declare_parameter<double>("gripper_close_position", -0.015);
     gripper_max_effort_ = declare_parameter<double>("gripper_max_effort", -1.0);
     gripper_width_control_enabled_ = declare_parameter<bool>("gripper_width_control_enabled", true);
-    gripper_fallback_object_width_m_ =
-      declare_parameter<double>("gripper_fallback_object_width_m", 0.06);
-    gripper_finger_home_half_gap_m_ =
-      declare_parameter<double>("gripper_finger_home_half_gap_m", 0.021);
-    gripper_pre_grasp_clearance_m_ =
-      declare_parameter<double>("gripper_pre_grasp_clearance_m", 0.012);
-    gripper_grasp_compression_m_ =
-      declare_parameter<double>("gripper_grasp_compression_m", 0.002);
-    gripper_grasp_clearance_m_ =
-      declare_parameter<double>("gripper_grasp_clearance_m", 0.0);
-    gripper_grasp_width_scale_ =
-      declare_parameter<double>("gripper_grasp_width_scale", 1.0);
+    gripper_fallback_object_width_m_ = declare_parameter<double>("gripper_fallback_object_width_m", 0.06);
+    gripper_finger_home_half_gap_m_ = declare_parameter<double>("gripper_finger_home_half_gap_m", 0.021);
+    gripper_pre_grasp_clearance_m_ = declare_parameter<double>("gripper_pre_grasp_clearance_m", 0.012);
+    gripper_grasp_compression_m_ = declare_parameter<double>("gripper_grasp_compression_m", 0.002);
+    gripper_grasp_clearance_m_ = declare_parameter<double>("gripper_grasp_clearance_m", 0.0);
+    gripper_grasp_width_scale_ = declare_parameter<double>("gripper_grasp_width_scale", 1.0);
     gripper_min_position_ = declare_parameter<double>("gripper_min_position", -0.010);
     gripper_max_position_ = declare_parameter<double>("gripper_max_position", 0.019);
-    gripper_min_measured_object_width_m_ =
-      declare_parameter<double>("gripper_min_measured_object_width_m", 0.01);
-    gripper_max_measured_object_width_m_ =
-      declare_parameter<double>("gripper_max_measured_object_width_m", 0.08);
+    gripper_min_measured_object_width_m_ = declare_parameter<double>("gripper_min_measured_object_width_m", 0.01);
+    gripper_max_measured_object_width_m_ = declare_parameter<double>("gripper_max_measured_object_width_m", 0.08);
 
     command_rate_hz_ = std::max(1.0, command_rate_hz_);
+    close_range_ready_max_age_s_ = std::max(0.1, close_range_ready_max_age_s_);
     max_linear_speed_ = std::max(0.0, max_linear_speed_);
     position_tolerance_m_ = std::max(0.005, position_tolerance_m_);
     close_after_stable_cycles_ = std::max(1, close_after_stable_cycles_);
@@ -546,6 +542,11 @@ private:
     grasp_completion_eef_lost_timeout_s_ =
       std::max(0.1, grasp_completion_eef_lost_timeout_s_);
     depth_roi_radius_px_ = std::max(0, depth_roi_radius_px_);
+    depth_std_max_m_ = std::max(0.0, depth_std_max_m_);
+    depth_min_fill_ratio_ = clampValue(depth_min_fill_ratio_, 0.0, 1.0);
+    depth_jump_limit_m_ = std::max(0.0, depth_jump_limit_m_);
+    stable_depth_frames_ = std::max(1, stable_depth_frames_);
+    min_depth_samples_ = std::max(1, min_depth_samples_);
     eef_refinement_switch_distance_m_ = std::max(0.01, eef_refinement_switch_distance_m_);
     eef_refinement_start_depth_m_ = std::max(min_valid_depth_m_, eef_refinement_start_depth_m_);
     eef_yolo_pre_enable_depth_m_ =
@@ -568,28 +569,23 @@ private:
     object_pregrasp_min_z_m_ = std::max(0.0, object_pregrasp_min_z_m_);
 	    object_pregrasp_lower_standoff_m_ = std::max(0.0, object_pregrasp_lower_standoff_m_);
 	    object_pregrasp_min_lower_z_m_ = std::max(0.0, object_pregrasp_min_lower_z_m_);
-	    joint_pregrasp_ready_positions_ =
-	      normalizedJointVector(joint_pregrasp_ready_positions_, {0.0, 0.65, -0.85, -1.20});
-	    joint_pregrasp_min_positions_ =
-	      normalizedJointVector(joint_pregrasp_min_positions_, {-3.14, -1.79, -0.94, -1.79});
-	    joint_pregrasp_max_positions_ =
-	      normalizedJointVector(joint_pregrasp_max_positions_, {3.14, 1.57, 1.38, 2.04});
+	    joint_pregrasp_ready_positions_ = normalizedJointVector(joint_pregrasp_ready_positions_, {0.0, 0.65, -0.85, -1.20});
+	    joint_pregrasp_min_positions_ = normalizedJointVector(joint_pregrasp_min_positions_, {-3.14, -1.79, -0.94, -1.79});
+	    joint_pregrasp_max_positions_ = normalizedJointVector(joint_pregrasp_max_positions_, {3.14, 1.57, 1.38, 2.04});
 	    for (std::size_t i = 0; i < arm_joint_names_.size(); ++i) {
 	      if (joint_pregrasp_min_positions_[i] > joint_pregrasp_max_positions_[i]) {
 	        std::swap(joint_pregrasp_min_positions_[i], joint_pregrasp_max_positions_[i]);
 	      }
 	    }
-	    joint_pregrasp_hold_current_duration_s_ =
-	      std::max(0.0, joint_pregrasp_hold_current_duration_s_);
+	    joint_pregrasp_hold_current_duration_s_ = std::max(0.0, joint_pregrasp_hold_current_duration_s_);
 	    joint_pregrasp_move_duration_s_ = std::max(0.2, joint_pregrasp_move_duration_s_);
-	    joint_pregrasp_joint3_lead_duration_ratio_ =
-	      clampValue(joint_pregrasp_joint3_lead_duration_ratio_, 0.1, 0.8);
-	    joint_pregrasp_joint3_lead_fraction_ =
-	      clampValue(joint_pregrasp_joint3_lead_fraction_, 0.1, 1.0);
+	    joint_pregrasp_joint3_lead_duration_ratio_ = clampValue(joint_pregrasp_joint3_lead_duration_ratio_, 0.1, 0.8);
+	    joint_pregrasp_joint3_lead_fraction_ = clampValue(joint_pregrasp_joint3_lead_fraction_, 0.1, 1.0);
 	    joint_pregrasp_sync_steps_ = std::max(1, joint_pregrasp_sync_steps_);
 	    joint_pregrasp_settle_s_ = std::max(0.0, joint_pregrasp_settle_s_);
 	    joint_pregrasp_tolerance_rad_ = std::max(0.001, joint_pregrasp_tolerance_rad_);
 	    joint_pregrasp_republish_period_s_ = std::max(0.2, joint_pregrasp_republish_period_s_);
+	    joint_pregrasp_joint3_max_step_rad_ = std::max(0.0, joint_pregrasp_joint3_max_step_rad_);
 	    eef_center_tolerance_px_ = std::max(1.0, eef_center_tolerance_px_);
     eef_close_tolerance_px_ = std::max(eef_center_tolerance_px_, eef_close_tolerance_px_);
     eef_depth_tolerance_m_ = std::max(0.001, eef_depth_tolerance_m_);
@@ -601,50 +597,49 @@ private:
     eef_forward_speed_mps_ = std::max(0.0, eef_forward_speed_mps_);
     eef_forward_fixed_duration_s_ = std::max(0.0, eef_forward_fixed_duration_s_);
     eef_forward_gate_timeout_s_ = std::max(0.0, eef_forward_gate_timeout_s_);
-    eef_forward_start_tolerance_px_ =
-      std::max(eef_close_tolerance_px_, eef_forward_start_tolerance_px_);
-    eef_forward_joint_nudge_duration_s_ =
-      std::max(0.1, eef_forward_joint_nudge_duration_s_);
-    eef_forward_joint_nudge_period_s_ =
-      std::max(0.05, eef_forward_joint_nudge_period_s_);
-    eef_forward_joint3_first_duration_ratio_ =
-      clampValue(eef_forward_joint3_first_duration_ratio_, 0.1, 0.9);
-    eef_forward_joint3_complete_delta_rad_ =
-      std::max(0.0, std::abs(eef_forward_joint3_complete_delta_rad_));
-    eef_forward_joint3_complete_tolerance_rad_ =
-      clampValue(eef_forward_joint3_complete_tolerance_rad_, 0.001, 0.10);
-    eef_forward_joint4_finish_tolerance_rad_ =
-      clampValue(eef_forward_joint4_finish_tolerance_rad_, 0.001, 0.10);
+    eef_forward_start_tolerance_px_ = std::max(eef_close_tolerance_px_, eef_forward_start_tolerance_px_);
+    eef_forward_joint_nudge_duration_s_ = std::max(0.1, eef_forward_joint_nudge_duration_s_);
+    eef_forward_joint_nudge_period_s_ = std::max(0.05, eef_forward_joint_nudge_period_s_);
+    eef_forward_joint3_first_duration_ratio_ = clampValue(eef_forward_joint3_first_duration_ratio_, 0.1, 0.9);
+    eef_forward_joint3_complete_delta_rad_ = std::max(0.0, std::abs(eef_forward_joint3_complete_delta_rad_));
+    eef_forward_joint3_complete_tolerance_rad_ = clampValue(eef_forward_joint3_complete_tolerance_rad_, 0.001, 0.10);
+    eef_forward_joint4_finish_tolerance_rad_ = clampValue(eef_forward_joint4_finish_tolerance_rad_, 0.001, 0.10);
     if (std::abs(eef_forward_roll_joint4_weight_) < 1.0e-6) {
       eef_forward_roll_joint4_weight_ = 1.0;
     }
     if (std::abs(pregrasp_roll_joint4_weight_) < 1.0e-6) {
       pregrasp_roll_joint4_weight_ = 1.0;
     }
+    eef_forward_ik_link2_x_m_ = std::max(0.0, eef_forward_ik_link2_x_m_);
+    eef_forward_ik_link2_z_m_ = std::max(0.0, eef_forward_ik_link2_z_m_);
+    eef_forward_ik_link3_m_ = std::max(0.01, eef_forward_ik_link3_m_);
+    eef_forward_ik_tool_m_ = std::max(0.0, eef_forward_ik_tool_m_);
+    eef_forward_ik_pitch_weight_ = clampValue(eef_forward_ik_pitch_weight_, 0.0, 2.0);
+    eef_forward_ik_damping_ = clampValue(eef_forward_ik_damping_, 1.0e-4, 0.5);
+    eef_forward_ik_iterations_ = std::max(1, eef_forward_ik_iterations_);
     eef_forward_joint4_rpy_roll_gain_ = std::max(0.0, eef_forward_joint4_rpy_roll_gain_);
-    eef_forward_joint4_rpy_roll_max_delta_rad_ =
-      std::max(0.0, eef_forward_joint4_rpy_roll_max_delta_rad_);
-    eef_forward_joint4_max_delta_rad_ =
-      std::max(0.0, eef_forward_joint4_max_delta_rad_);
+    eef_forward_joint4_rpy_roll_max_delta_rad_ = std::max(0.0, eef_forward_joint4_rpy_roll_max_delta_rad_);
+    eef_forward_joint4_max_delta_rad_ = std::max(0.0, eef_forward_joint4_max_delta_rad_);
     eef_forward_joint4_ground_parallel_limit_rad_ = clampValue(
       eef_forward_joint4_ground_parallel_limit_rad_,
       joint_pregrasp_min_positions_[3],
       joint_pregrasp_max_positions_[3]);
-    eef_forward_joint4_ground_limit_tolerance_rad_ =
-      clampValue(eef_forward_joint4_ground_limit_tolerance_rad_, 0.0, 0.10);
-    front_bbox_close_area_ratio_ =
-      clampValue(front_bbox_close_area_ratio_, 0.05, 1.0);
-    eef_bbox_close_area_ratio_ =
-      clampValue(eef_bbox_close_area_ratio_, 0.05, 1.0);
-    eef_forward_min_advance_before_close_m_ =
-      clampValue(eef_forward_min_advance_before_close_m_, 0.0, eef_forward_distance_m_);
+    eef_forward_joint4_ground_limit_tolerance_rad_ = clampValue(eef_forward_joint4_ground_limit_tolerance_rad_, 0.0, 0.10);
+    front_bbox_close_area_ratio_ = clampValue(front_bbox_close_area_ratio_, 0.05, 1.0);
+    eef_bbox_close_area_ratio_ = clampValue(eef_bbox_close_area_ratio_, 0.05, 1.0);
+    eef_forward_min_advance_before_close_m_ = clampValue(eef_forward_min_advance_before_close_m_, 0.0, eef_forward_distance_m_);
     handoff_joint_move_duration_s_ = std::max(0.1, handoff_joint_move_duration_s_);
     handoff_joint_settle_s_ = std::max(0.0, handoff_joint_settle_s_);
-    handoff_rotate_angular_speed_rad_s_ =
-      std::max(0.05, std::abs(handoff_rotate_angular_speed_rad_s_));
+    handoff_grasp_settle_s_ = std::max(0.0, handoff_grasp_settle_s_);
+    handoff_lift_duration_s_ = std::max(0.2, handoff_lift_duration_s_);
+    handoff_joint1_center_target_rad_ = clampValue(
+      handoff_joint1_center_target_rad_,
+      joint_pregrasp_min_positions_[0],
+      joint_pregrasp_max_positions_[0]);
+    handoff_joint1_center_tolerance_rad_ = clampValue(handoff_joint1_center_tolerance_rad_, 0.001, 0.30);
+    handoff_rotate_angular_speed_rad_s_ = std::max(0.05, std::abs(handoff_rotate_angular_speed_rad_s_));
     handoff_release_settle_s_ = std::max(0.0, handoff_release_settle_s_);
-    handoff_stay_joint_positions_ =
-      normalizedJointVector(handoff_stay_joint_positions_, {0.104311, 0.027612, -0.001534, -1.638291});
+    handoff_stay_joint_positions_ = normalizedJointVector(handoff_stay_joint_positions_, {0.104311, 0.027612, -0.001534, -1.638291});
     triangulation_extend_tolerance_m_ = std::max(0.005, triangulation_extend_tolerance_m_);
     triangulation_extend_gain_ = std::max(0.0, triangulation_extend_gain_);
     triangulation_extend_max_speed_ = std::max(0.0, triangulation_extend_max_speed_);
@@ -660,10 +655,8 @@ private:
     if (!std::isfinite(eef_front_camera_offset_z_m_)) {
       eef_front_camera_offset_z_m_ = 0.0;
     }
-    color_triangulation_base_stop_object_x_m_ =
-      std::max(0.01, color_triangulation_base_stop_object_x_m_);
-    color_triangulation_min_object_x_m_ =
-      clampValue(color_triangulation_min_object_x_m_, 0.0, color_triangulation_base_stop_object_x_m_);
+    color_triangulation_base_stop_object_x_m_ = std::max(0.01, color_triangulation_base_stop_object_x_m_);
+    color_triangulation_min_object_x_m_ = clampValue(color_triangulation_min_object_x_m_, 0.0, color_triangulation_base_stop_object_x_m_);
     cargo_sequence_next_ = std::max(1, cargo_sequence_next_);
     if (gripper_min_position_ > gripper_max_position_) {
       std::swap(gripper_min_position_, gripper_max_position_);
@@ -675,10 +668,8 @@ private:
     eef_camera_fallback_height_px_ = std::max(1, eef_camera_fallback_height_px_);
     eef_camera_fallback_fx_ = std::max(1.0, eef_camera_fallback_fx_);
     eef_camera_fallback_fy_ = std::max(1.0, eef_camera_fallback_fy_);
-    gripper_open_position_ = clampValue(
-      gripper_open_position_, gripper_min_position_, gripper_max_position_);
-    gripper_close_position_ = clampValue(
-      gripper_close_position_, gripper_min_position_, gripper_max_position_);
+    gripper_open_position_ = clampValue(gripper_open_position_, gripper_min_position_, gripper_max_position_);
+    gripper_close_position_ = clampValue(gripper_close_position_, gripper_min_position_, gripper_max_position_);
     gripper_fallback_object_width_m_ = std::max(0.0, gripper_fallback_object_width_m_);
     gripper_finger_home_half_gap_m_ = std::max(0.0, gripper_finger_home_half_gap_m_);
     gripper_pre_grasp_clearance_m_ = std::max(0.0, gripper_pre_grasp_clearance_m_);
@@ -707,7 +698,7 @@ private:
         width,
         height,
         now()};
-      should_auto_start = auto_start_on_bbox_ && !active_ && !done_;
+      should_auto_start = auto_start_on_bbox_ && !active_ && !done_ && !safety_abort_latched_;
     }
 
     if (should_auto_start) {
@@ -718,6 +709,9 @@ private:
   void onDepth(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
+      return;
+    }
     latest_depth_ = msg;
   }
 
@@ -739,6 +733,20 @@ private:
       width,
       height,
       now()};
+  }
+
+  void onCloseRangeReady(const std_msgs::msg::Bool::ConstSharedPtr msg)
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    close_range_ready_ = msg->data;
+    close_range_ready_stamp_ = now();
+  }
+
+  void onStableObjectPoint(const geometry_msgs::msg::PointStamped::ConstSharedPtr msg)
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    latest_stable_object_point_ = *msg;
+    latest_stable_object_stamp_ = now();
   }
 
   void onCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg)
@@ -813,14 +821,23 @@ private:
       publishBaseStop();
       publishBaseHold(true);
       publishEefAutoInitEnable(false);
-      publishStatus(
-        "start ignored after EEF forward safety abort; publish true to /mp_control/cancel or relaunch before retry",
-        true);
+      if (!safety_abort_ignore_reported_) {
+        safety_abort_ignore_reported_ = true;
+        publishStatus(
+          "start ignored after EEF forward safety abort; publish true to /mp_control/cancel or relaunch before retry",
+          true);
+      }
+      return;
+    }
+
+    if (active_ && !done_) {
+      publishStatus("start ignored because sequence already active", false);
       return;
     }
 
     active_ = true;
     done_ = false;
+    safety_abort_ignore_reported_ = false;
     close_sent_ = false;
     eef_bbox_seen_after_close_ = false;
     open_sent_ = false;
@@ -828,20 +845,31 @@ private:
       std::lock_guard<std::mutex> lock(data_mutex_);
       eef_refinement_requested_ = false;
       latest_eef_bbox_.reset();
+      latest_stable_object_point_.reset();
+      latest_stable_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      close_range_ready_ = false;
+      close_range_ready_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      close_range_pregrasp_latched_ = false;
+      resetDepthFilterStateLocked();
     }
     object_pregrasp_horizontal_done_ = false;
     joint_pregrasp_sent_ = false;
     joint_pregrasp_done_ = false;
     joint_pregrasp_target_.reset();
     joint_pregrasp_controller_target_.reset();
+    joint_pregrasp_controller_step_target_.reset();
     joint_pregrasp_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     joint_pregrasp_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_lift_duration_s_ = std::max(0.1, handoff_lift_duration_s_);
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
     handoff_stay_controller_target_.reset();
+    handoff_joint1_target_rad_.reset();
+    handoff_joint1_centering_ = false;
+    handoff_joint1_centered_for_rotate_ = false;
     resetEefRefinementMotionState();
     eef_refinement_object_in_target_.reset();
     eef_refinement_use_bbox_center_ = false;
@@ -869,6 +897,7 @@ private:
   void cancelSequence(const std::string & reason)
   {
     safety_abort_latched_ = false;
+    safety_abort_ignore_reported_ = false;
     active_ = false;
     done_ = false;
     eef_bbox_seen_after_close_ = false;
@@ -876,6 +905,12 @@ private:
       std::lock_guard<std::mutex> lock(data_mutex_);
       eef_refinement_requested_ = false;
       latest_eef_bbox_.reset();
+      latest_stable_object_point_.reset();
+      latest_stable_object_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      close_range_ready_ = false;
+      close_range_ready_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      close_range_pregrasp_latched_ = false;
+      resetDepthFilterStateLocked();
     }
     object_pregrasp_horizontal_done_ = false;
     joint_pregrasp_sent_ = false;
@@ -890,6 +925,9 @@ private:
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
     handoff_stay_controller_target_.reset();
+    handoff_joint1_target_rad_.reset();
+    handoff_joint1_centering_ = false;
+    handoff_joint1_centered_for_rotate_ = false;
     resetEefRefinementMotionState();
     eef_refinement_object_in_target_.reset();
     eef_refinement_use_bbox_center_ = false;
@@ -945,7 +983,12 @@ private:
     }
 
     std::string object_block_reason;
-    auto maybe_object = estimateObjectPoint(&object_block_reason);
+    auto maybe_object = latestStableObjectInTarget();
+    if (maybe_object) {
+      object_block_reason = "stable object point from " + stable_object_topic_;
+    } else {
+      maybe_object = estimateObjectPoint(&object_block_reason);
+    }
     bool using_latched_depth_for_pregrasp = false;
     bool using_visual_bbox_for_pregrasp = false;
     bool command_published = false;
@@ -956,6 +999,14 @@ private:
         (maybe_object ? maybe_object : latestDepthObjectInTarget());
       const bool front_bbox_size_close_ready = isFrontBboxCloseBySize();
       const bool eef_bbox_ready = shouldHoldForEefRefinement();
+      const bool front_size_object_close =
+        front_size_object &&
+        objectGoalXForPregrasp(*front_size_object) <=
+        color_triangulation_base_stop_object_x_m_;
+
+      if (front_size_object_close) {
+        close_range_pregrasp_latched_ = true;
+      }
       if (depth_reference) {
         prepareEefColorTriangulation(*depth_reference, &color_reason);
       } else {
@@ -976,17 +1027,18 @@ private:
       if (!maybe_color_object) {
         const bool visual_reference_close =
           isVisualPregraspReferenceClose(front_size_object, depth_reference);
+
         const bool front_size_close_ready =
-          (front_size_object &&
-          objectGoalXForPregrasp(*front_size_object) <=
-          color_triangulation_base_stop_object_x_m_) ||
-          (front_bbox_size_close_ready && eef_bbox_ready && visual_reference_close);
+          close_range_pregrasp_latched_ ||
+          front_size_object_close;
+
         if (front_size_close_ready) {
           maybe_object = front_size_object ? front_size_object : depth_reference;
-          if (!maybe_object && eef_bbox_ready && visual_reference_close) {
+          if (close_range_pregrasp_latched_ || front_size_object_close || !maybe_object) {
             maybe_object = makeVisualPregraspObject(eef_tf);
             using_visual_bbox_for_pregrasp = true;
           }
+
           using_latched_depth_for_pregrasp = true;
           object_block_reason.clear();
           std::ostringstream status;
@@ -1013,7 +1065,7 @@ private:
           std::ostringstream status;
           status << "after depth limit; waiting for close-range color triangulation: "
                  << color_reason
-                 << "; base continuing toward object_x="
+                 << "; base tracker fallback approach allowed toward object_x="
                  << color_triangulation_base_stop_object_x_m_;
           publishStatus(status.str());
           return;
@@ -1022,18 +1074,21 @@ private:
         const double color_goal_x = maybe_color_object->point.x + grasp_offset_x_;
         const bool visual_reference_close =
           isVisualPregraspReferenceClose(front_size_object, depth_reference);
+
+        if (color_goal_x <= color_triangulation_base_stop_object_x_m_ ||
+            front_size_object_close) {
+          close_range_pregrasp_latched_ = true;
+        }
+
         const bool front_size_close_ready =
-          (front_size_object &&
-          objectGoalXForPregrasp(*front_size_object) <=
-          color_triangulation_base_stop_object_x_m_) ||
-          (front_bbox_size_close_ready && eef_bbox_ready && visual_reference_close);
+          close_range_pregrasp_latched_ ||
+          front_size_object_close;
+
         if (color_goal_x > color_triangulation_base_stop_object_x_m_ && front_size_close_ready) {
-          maybe_object = front_size_object ? front_size_object : depth_reference;
-          if (!maybe_object && eef_bbox_ready && visual_reference_close) {
-            maybe_object = makeVisualPregraspObject(eef_tf);
-            using_visual_bbox_for_pregrasp = true;
-          }
+          maybe_object = makeVisualPregraspObject(eef_tf);
+          using_visual_bbox_for_pregrasp = true;
           using_latched_depth_for_pregrasp = true;
+
           object_block_reason.clear();
           std::ostringstream status;
           status << "color triangulation still far object_x=" << color_goal_x
@@ -1065,24 +1120,36 @@ private:
         std::ostringstream status;
         status << "after depth limit; waiting for close-range color triangulation: "
                << color_reason
-               << "; base continuing toward object_x="
+               << "; base tracker fallback approach allowed toward object_x="
                << color_triangulation_base_stop_object_x_m_;
         publishStatus(status.str());
         return;
       }
 
       const double color_goal_x = maybe_object->point.x + grasp_offset_x_;
-      if (!using_latched_depth_for_pregrasp &&
+      if (color_goal_x <= color_triangulation_base_stop_object_x_m_ ||
+          front_size_object_close) {
+        close_range_pregrasp_latched_ = true;
+      }
+
+      if (!close_range_pregrasp_latched_ &&
+          !using_latched_depth_for_pregrasp &&
           color_goal_x > color_triangulation_base_stop_object_x_m_) {
         stable_cycles_ = 0;
         publishBaseHold(false);
         publishStop();
         std::ostringstream status;
         status << "color triangulation approach: object_x=" << color_goal_x
-               << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
-               << "; depth ignored after " << eef_refinement_start_depth_m_ << "m";
+              << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
+              << "; depth ignored after " << eef_refinement_start_depth_m_ << "m";
         publishStatus(status.str());
         return;
+      }
+
+      if (close_range_pregrasp_latched_) {
+        using_latched_depth_for_pregrasp = true;
+        publishBaseHold(true);
+        publishBaseStop();
       }
     }
 
@@ -1095,6 +1162,14 @@ private:
     }
 
     if (!maybe_object) {
+      if (require_close_range_ready_for_pregrasp_ && !closeRangeReadyFresh()) {
+        publishBaseHold(false);
+        publishStatus(
+          "waiting for close-range ready; base released for depth_perception approach: " +
+          object_block_reason);
+        return;
+      }
+      
       if (use_eef_refinement_ &&
           (!use_color_triangulation_after_min_depth_ || useColorTriangulationAfterMinDepth()) &&
           shouldHoldForEefRefinement()) {
@@ -1126,6 +1201,26 @@ private:
     const double err_y = goal_y - eef_y;
     const double err_z = goal_z - eef_z;
     const double err_norm = vectorNorm(err_x, err_y, err_z);
+    // if (use_joint_pregrasp_ && !use_eef_refinement_) {
+    //   publishBaseHold(true);
+    //   publishBaseStop();
+    //   publishStop();
+
+    //   const bool joint_pregrasp_ready = updateJointPregrasp();
+    //   if (!joint_pregrasp_ready) {
+    //     publishStatus("aruco joint pregrasp running");
+    //     return;
+    //   }
+
+    //   if (close_gripper_on_arrival_ && !close_sent_) {
+    //     sendGripperGraspForObject();
+    //     close_sent_ = true;
+    //   }
+
+    //   completeGrasp(
+    //     "joint pregrasp complete; gripper closed; grasp sequence complete");
+    //   return;
+    // }
 
     const bool object_x_ready_for_eef = use_color_triangulation_after_min_depth_ ?
       (using_latched_depth_for_pregrasp || goal_x <= color_triangulation_base_stop_object_x_m_) :
@@ -1144,6 +1239,32 @@ private:
       (!use_color_triangulation_after_min_depth_ || object_x_ready_for_eef) &&
       eef_candidate;
 	    if (use_eef_now) {
+      if (require_close_range_ready_for_pregrasp_ && !closeRangeReadyFresh()) {
+        if (!object_x_ready_for_eef) {
+          publishBaseHold(false);
+          publishStop();
+          std::ostringstream status;
+          status << "waiting for close-range ready from depth_perception before pregrasp"
+                 << ": goal_x=" << goal_x
+                 << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
+                 << " err_norm=" << err_norm
+                 << " object_x_ready=" << (object_x_ready_for_eef ? "true" : "false")
+                 << " depth_ready=" << (depth_ready_for_eef ? "true" : "false");
+          publishStatus(status.str());
+          return;
+        }
+
+        publishBaseHold(true);
+        publishBaseStop();
+        std::ostringstream status;
+        status << "local close-range stop by object_x; depth_perception close_range_ready missing/stale"
+               << ": goal_x=" << goal_x
+               << " target_stop_x=" << color_triangulation_base_stop_object_x_m_
+               << " err_norm=" << err_norm
+               << " object_x_ready=true"
+               << " depth_ready=" << (depth_ready_for_eef ? "true" : "false");
+        publishStatus(status.str());
+      }
 	      publishBaseHold(true);
 	      publishBaseStop();
 	      const bool joint_pregrasp_ready =
@@ -1151,20 +1272,49 @@ private:
 	      if (!joint_pregrasp_ready) {
 	        return;
 	      }
-	      if (!startMoveItServo()) {
-	        publishStatus("waiting for MoveIt Servo start before EEF refinement");
-	        return;
-	      }
-	      if (!use_joint_pregrasp_) {
-	        bool extension_cmd_published = false;
-	        if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
-	          return;
-	        }
-	      }
-	      if (!prepareEefRefinement(object)) {
-	        return;
-      }
-      eef_refinement_object_in_target_ = object;
+	      // if (!startMoveItServo()) {
+	      //   publishStatus("waiting for MoveIt Servo start before EEF refinement");
+	      //   return;
+	      // }
+	      // if (!use_joint_pregrasp_) {
+	      //   bool extension_cmd_published = false;
+	      //   if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
+	      //     return;
+	      //   }
+	      // }
+	      // if (!prepareEefRefinement(object)) {
+	      //   return;
+        // }
+        if (use_joint_pregrasp_) {
+          publishStop();
+          publishBaseStop();
+
+          if (close_gripper_on_arrival_ && !close_sent_) {
+            sendGripperGraspForObject();
+            close_sent_ = true;
+          }
+
+          completeGrasp(
+            "joint pregrasp complete; gripper closed; starting handoff joint1 turn");
+          return;
+        }
+
+        if (!startMoveItServo()) {
+          publishStatus("waiting for MoveIt Servo start before EEF refinement");
+          return;
+        }
+
+        if (!use_joint_pregrasp_) {
+          bool extension_cmd_published = false;
+          if (!moveArmToObjectPregraspPose(eef_tf, object, &extension_cmd_published)) {
+            return;
+          }
+        }
+
+        if (!prepareEefRefinement(object)) {
+          return;
+        }
+              eef_refinement_object_in_target_ = object;
       eef_refinement_use_bbox_center_ = using_visual_bbox_for_pregrasp;
       stage_ = GraspStage::EEF_REFINE;
       stable_cycles_ = 0;
@@ -1229,12 +1379,48 @@ private:
   {
     const auto stamp = now();
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
+      return std::nullopt;
+    }
     if (!latest_depth_object_in_target_ ||
         latest_depth_object_stamp_.nanoseconds() == 0 ||
         (stamp - latest_depth_object_stamp_).seconds() > max_target_age_s_) {
       return std::nullopt;
     }
     return latest_depth_object_in_target_;
+  }
+
+  std::optional<geometry_msgs::msg::PointStamped> latestStableObjectInTarget()
+  {
+    const auto stamp = now();
+    std::optional<geometry_msgs::msg::PointStamped> object;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (!latest_stable_object_point_ ||
+          latest_stable_object_stamp_.nanoseconds() == 0 ||
+          (stamp - latest_stable_object_stamp_).seconds() > max_target_age_s_) {
+        return std::nullopt;
+      }
+      object = latest_stable_object_point_;
+    }
+
+    if (!object) {
+      return std::nullopt;
+    }
+    if (object->header.frame_id.empty() || object->header.frame_id == target_frame_) {
+      object->header.frame_id = target_frame_;
+      return object;
+    }
+
+    try {
+      return tf_buffer_.transform(*object, target_frame_);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "stable object TF transform failed from %s to %s: %s",
+        object->header.frame_id.c_str(), target_frame_.c_str(), ex.what());
+      return std::nullopt;
+    }
   }
 
   std::optional<geometry_msgs::msg::PointStamped> estimateObjectPointFromFrontBboxSize()
@@ -1349,6 +1535,15 @@ private:
     }
     return latest_eef_bbox_ &&
       (stamp - latest_eef_bbox_->stamp).seconds() <= max_target_age_s_;
+  }
+
+  bool closeRangeReadyFresh()
+  {
+    const auto stamp = now();
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return close_range_ready_ &&
+      close_range_ready_stamp_.nanoseconds() != 0 &&
+      (stamp - close_range_ready_stamp_).seconds() <= close_range_ready_max_age_s_;
   }
 
   double objectGoalXForPregrasp(const geometry_msgs::msg::PointStamped & object) const
@@ -1845,25 +2040,28 @@ private:
       joint_progress_gate_enabled &&
       joint_progress.available &&
       joint_progress.joint3_complete;
+    const bool all_joints_extended =
+      joint_progress_gate_enabled &&
+      joint_progress.available &&
+      joint_progress.complete;
+    const bool analytic_ik_extension_complete =
+      eef_forward_use_analytic_ik_ &&
+      joint_progress_gate_enabled &&
+      min_advance_complete &&
+      (!close_after_full_eef_forward_extension_ || distance_extension_complete);
     const bool joint_based_extension_complete =
-      joint3_extension_complete && min_advance_complete;
+      eef_forward_use_analytic_ik_ ?
+      (analytic_ik_extension_complete && all_joints_extended) :
+      all_joints_extended;
     const bool arm_extension_complete =
-      distance_extension_complete ||
-      joint_based_extension_complete;
-    const bool joint3_limit_reached_without_advance =
-      joint3_extension_complete &&
+      distance_extension_complete || joint_based_extension_complete;
+    const bool continue_joint3_after_required =
+      !eef_forward_use_analytic_ik_ &&
+      joint_progress_gate_enabled &&
+      joint_progress.available &&
+      joint_progress.joint3_complete &&
       !min_advance_complete &&
       !distance_extension_complete;
-    if (joint3_limit_reached_without_advance) {
-      abortEefForwardAdvance(
-        "EEF forward aborted: joint3 extension limit reached before EEF advance; possible collision or kinematic stall",
-        advanced_x,
-        elapsed_s,
-        joint_progress,
-        eef_tf);
-      return;
-    }
-    const bool continue_joint3_after_required = false;
     const bool fixed_duration_mode = eef_forward_fixed_duration_s_ > 0.0;
     const bool elapsed_enough_for_close =
       !fixed_duration_mode || elapsed_s >= eef_forward_fixed_duration_s_;
@@ -1908,8 +2106,8 @@ private:
       return;
     }
     const bool should_continue_forward =
-      (fixed_duration_mode && elapsed_s < eef_forward_fixed_duration_s_) ||
-      (!fixed_duration_mode && !arm_extension_complete);
+      (fixed_duration_mode && elapsed_s < eef_forward_fixed_duration_s_); // ||
+      // (!fixed_duration_mode && !arm_extension_complete);
     if (should_continue_forward) {
       publishEefForwardAdvanceCommand(rpy_error, continue_joint3_after_required);
       std::ostringstream status;
@@ -1934,6 +2132,8 @@ private:
              << (joint3_extension_complete ? "true" : "false")
              << " joint_based_extension_complete="
              << (joint_based_extension_complete ? "true" : "false")
+             << " analytic_ik_extension_complete="
+             << (analytic_ik_extension_complete ? "true" : "false")
              << " continue_joint3_after_required="
              << (continue_joint3_after_required ? "true" : "false")
              << " arm_extension_complete="
@@ -1981,6 +2181,8 @@ private:
              << (joint3_extension_complete ? "true" : "false")
              << " joint_based_extension_complete="
              << (joint_based_extension_complete ? "true" : "false")
+             << " analytic_ik_extension_complete="
+             << (analytic_ik_extension_complete ? "true" : "false")
              << " arm_extension_complete="
              << (arm_extension_complete ? "true" : "false")
              << " close_after_full_eef_forward_extension="
@@ -2109,21 +2311,260 @@ private:
       eef_forward_roll_joint4_weight_ * joints[3];
   }
 
-  double joint4ForPreservedEefForwardRoll(
-    const std::array<double, 4> & reference,
-    const std::array<double, 4> & target) const
-  {
-    const double reference_roll_proxy = eefForwardGripperRollProxyFromJoints(reference);
-    return (
-      reference_roll_proxy -
-      eef_forward_roll_joint2_weight_ * target[1] -
-      eef_forward_roll_joint3_weight_ * target[2]) /
-      eef_forward_roll_joint4_weight_;
-  }
+    double joint4ForPreservedEefForwardRoll(
+      const std::array<double, 4> & reference,
+      const std::array<double, 4> & target) const
+    {
+      if (std::abs(eef_forward_roll_joint4_weight_) < 1.0e-6) {
+        return reference[3] -
+          eef_forward_roll_joint2_weight_ * (target[1] - reference[1]) -
+          eef_forward_roll_joint3_weight_ * (target[2] - reference[2]);
+      }
+
+      const double reference_roll_proxy = eefForwardGripperRollProxyFromJoints(reference);
+      return (
+        reference_roll_proxy -
+        eef_forward_roll_joint2_weight_ * target[1] -
+        eef_forward_roll_joint3_weight_ * target[2]) /
+        eef_forward_roll_joint4_weight_;
+    }
 
   double eefForwardJoint3Direction() const
   {
     return eef_forward_joint3_delta_rad_ < 0.0 ? -1.0 : 1.0;
+  }
+
+  double eefForwardEffectiveJoint3RequiredRad(
+    const std::array<double, 4> & start) const
+  {
+    const double requested = std::max(0.0, eef_forward_joint3_complete_delta_rad_);
+    if (requested <= 0.0) {
+      return 0.0;
+    }
+
+    const double direction = eefForwardJoint3Direction();
+    const double requested_target = start[2] + direction * requested;
+    const double clamped_target = clampValue(
+      requested_target,
+      joint_pregrasp_min_positions_[2],
+      joint_pregrasp_max_positions_[2]);
+    return std::abs(clamped_target - start[2]);
+  }
+
+  double bezierEase01(double t) const
+  {
+    t = clampValue(t, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  double clampStep(double delta, double max_abs_step) const
+  {
+    if (max_abs_step <= 0.0) {
+      return delta;
+    }
+    return clampValue(delta, -max_abs_step, max_abs_step);
+  }
+
+  std::string enforceEefForwardMonotonicTarget(
+    const std::array<double, 4> & current,
+    const std::array<double, 4> & start,
+    const std::array<double, 4> & reference,
+    std::array<double, 4> & target) const
+  {
+    std::string reason = "none";
+    for (std::size_t i = 1; i <= 3; ++i) {
+      const double planned_delta = reference[i] - start[i];
+      const double target_delta = target[i] - current[i];
+      if (
+        std::abs(planned_delta) > 1.0e-6 &&
+        std::abs(target_delta) > 1.0e-6 &&
+        planned_delta * target_delta < 0.0)
+      {
+        target[i] = current[i];
+        if (reason == "none") {
+          reason.clear();
+        } else {
+          reason += ",";
+        }
+        reason += arm_joint_names_[i];
+        reason += ":hold_reverse";
+      }
+    }
+    return reason;
+  }
+
+  PlanarIkPose eefForwardIkPoseFromJoints(const std::array<double, 4> & joints) const
+  {
+    const double link2_len =
+      std::hypot(eef_forward_ik_link2_x_m_, eef_forward_ik_link2_z_m_);
+    const double link2_angle =
+      std::atan2(eef_forward_ik_link2_z_m_, eef_forward_ik_link2_x_m_);
+    const double theta2 = joints[1];
+    const double theta3 = joints[1] + joints[2];
+    const double theta4 = joints[1] + joints[2] + joints[3];
+
+    PlanarIkPose pose;
+    pose.x =
+      link2_len * std::cos(theta2 + link2_angle) +
+      eef_forward_ik_link3_m_ * std::cos(theta3) +
+      eef_forward_ik_tool_m_ * std::cos(theta4);
+    pose.z =
+      link2_len * std::sin(theta2 + link2_angle) +
+      eef_forward_ik_link3_m_ * std::sin(theta3) +
+      eef_forward_ik_tool_m_ * std::sin(theta4);
+    pose.pitch = normalizeAngle(theta4);
+    return pose;
+  }
+
+  bool solveLinear3x3(
+    std::array<std::array<double, 3>, 3> matrix,
+    std::array<double, 3> rhs,
+    std::array<double, 3> * solution) const
+  {
+    for (int pivot = 0; pivot < 3; ++pivot) {
+      int pivot_row = pivot;
+      double pivot_abs = std::abs(matrix[pivot][pivot]);
+      for (int row = pivot + 1; row < 3; ++row) {
+        const double candidate_abs = std::abs(matrix[row][pivot]);
+        if (candidate_abs > pivot_abs) {
+          pivot_abs = candidate_abs;
+          pivot_row = row;
+        }
+      }
+      if (pivot_abs < 1.0e-9) {
+        return false;
+      }
+      if (pivot_row != pivot) {
+        std::swap(matrix[pivot], matrix[pivot_row]);
+        std::swap(rhs[pivot], rhs[pivot_row]);
+      }
+
+      const double pivot_value = matrix[pivot][pivot];
+      for (int col = pivot; col < 3; ++col) {
+        matrix[pivot][col] /= pivot_value;
+      }
+      rhs[pivot] /= pivot_value;
+
+      for (int row = 0; row < 3; ++row) {
+        if (row == pivot) {
+          continue;
+        }
+        const double factor = matrix[row][pivot];
+        for (int col = pivot; col < 3; ++col) {
+          matrix[row][col] -= factor * matrix[pivot][col];
+        }
+        rhs[row] -= factor * rhs[pivot];
+      }
+    }
+
+    *solution = rhs;
+    return true;
+  }
+
+  PlanarIkResult solveEefForwardPlanarIk(
+    const std::array<double, 4> & start,
+    const std::array<double, 4> & current,
+    double target_advance_m) const
+  {
+    PlanarIkResult result;
+    result.controller_target = current;
+
+    const PlanarIkPose start_pose = eefForwardIkPoseFromJoints(start);
+    result.target_pose = start_pose;
+    result.target_pose.x += target_advance_m;
+
+    std::array<double, 4> solution = current;
+    solution[0] = current[0];
+    const double lambda2 = eef_forward_ik_damping_ * eef_forward_ik_damping_;
+    const std::array<double, 3> row_weights{
+      1.0,
+      1.0,
+      eef_forward_ik_pitch_weight_};
+
+    for (int iter = 0; iter < eef_forward_ik_iterations_; ++iter) {
+      const PlanarIkPose pose = eefForwardIkPoseFromJoints(solution);
+      std::array<double, 3> error{
+        result.target_pose.x - pose.x,
+        result.target_pose.z - pose.z,
+        normalizeAngle(result.target_pose.pitch - pose.pitch)};
+      result.error_norm = std::hypot(error[0], error[1]);
+      result.solved_pose = pose;
+      result.iterations = iter + 1;
+      if (result.error_norm < 0.002 && std::abs(error[2]) < 0.04) {
+        result.success = true;
+        result.reason = "converged";
+        break;
+      }
+
+      std::array<std::array<double, 3>, 3> jacobian{};
+      constexpr double eps = 1.0e-4;
+      for (int col = 0; col < 3; ++col) {
+        std::array<double, 4> perturbed = solution;
+        perturbed[static_cast<std::size_t>(col + 1)] += eps;
+        const PlanarIkPose perturbed_pose = eefForwardIkPoseFromJoints(perturbed);
+        jacobian[0][col] = (perturbed_pose.x - pose.x) / eps;
+        jacobian[1][col] = (perturbed_pose.z - pose.z) / eps;
+        jacobian[2][col] = normalizeAngle(perturbed_pose.pitch - pose.pitch) / eps;
+      }
+
+      std::array<std::array<double, 3>, 3> weighted_jacobian{};
+      std::array<double, 3> weighted_error{};
+      for (int row = 0; row < 3; ++row) {
+        weighted_error[row] = error[row] * row_weights[row];
+        for (int col = 0; col < 3; ++col) {
+          weighted_jacobian[row][col] = jacobian[row][col] * row_weights[row];
+        }
+      }
+
+      std::array<std::array<double, 3>, 3> normal{};
+      for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+          for (int k = 0; k < 3; ++k) {
+            normal[row][col] += weighted_jacobian[row][k] * weighted_jacobian[col][k];
+          }
+        }
+        normal[row][row] += lambda2;
+      }
+
+      std::array<double, 3> intermediate{};
+      if (!solveLinear3x3(normal, weighted_error, &intermediate)) {
+        result.reason = "singular_dls_matrix";
+        break;
+      }
+
+      std::array<double, 3> delta{};
+      for (int col = 0; col < 3; ++col) {
+        for (int row = 0; row < 3; ++row) {
+          delta[col] += weighted_jacobian[row][col] * intermediate[row];
+        }
+      }
+
+      bool changed = false;
+      for (int col = 0; col < 3; ++col) {
+        const std::size_t joint_index = static_cast<std::size_t>(col + 1);
+        const double limited_delta = clampStep(delta[col], 0.05);
+        const double next_position = clampValue(
+          solution[joint_index] + limited_delta,
+          joint_pregrasp_min_positions_[joint_index],
+          joint_pregrasp_max_positions_[joint_index]);
+        changed = changed || std::abs(next_position - solution[joint_index]) > 1.0e-6;
+        solution[joint_index] = next_position;
+      }
+      if (!changed) {
+        result.reason = "joint_limits";
+        break;
+      }
+    }
+
+    if (result.reason.empty()) {
+      result.reason = result.success ? "converged" : "iteration_limit";
+    }
+    result.controller_target = clampJointPregraspTarget(solution);
+    result.solved_pose = eefForwardIkPoseFromJoints(result.controller_target);
+    result.error_norm = std::hypot(
+      result.target_pose.x - result.solved_pose.x,
+      result.target_pose.z - result.solved_pose.z);
+    return result;
   }
 
   double stepJointWithoutReversingTowardLimit(
@@ -2150,8 +2591,8 @@ private:
     }
 
     progress.available = true;
-    progress.joint3_required_rad = eef_forward_joint3_complete_delta_rad_;
     const auto & start = *eef_forward_start_joint_positions_;
+    progress.joint3_required_rad = eefForwardEffectiveJoint3RequiredRad(start);
     const double direction = eefForwardJoint3Direction();
     progress.joint3_progress_rad =
       std::max(0.0, direction * (current[2] - start[2]));
@@ -2160,10 +2601,34 @@ private:
       progress.joint3_progress_rad + eef_forward_joint3_complete_tolerance_rad_ >=
       progress.joint3_required_rad;
 
+    const double joint2_direction =
+      eef_forward_bezier_joint2_total_delta_rad_ >= 0.0 ? 1.0 : -1.0;
+
+    const double requested_joint2_target =
+      start[1] + joint2_direction * std::abs(eef_forward_bezier_joint2_total_delta_rad_);
+
+    const double clamped_joint2_target = clampValue(
+      requested_joint2_target,
+      joint_pregrasp_min_positions_[1],
+      joint_pregrasp_max_positions_[1]);
+
+    progress.joint2_required_rad = std::abs(clamped_joint2_target - start[1]);
+
+    progress.joint2_progress_rad =
+      std::max(0.0, joint2_direction * (current[1] - start[1]));
+
+    progress.joint2_complete =
+      progress.joint2_required_rad <= 0.0 ||
+      progress.joint2_progress_rad + eef_forward_joint3_complete_tolerance_rad_ >=
+      progress.joint2_required_rad;
+
     if (!eef_forward_joint4_after_joint3_complete_) {
       progress.joint4_complete = true;
       progress.joint4_target_rad = current[3];
-      progress.complete = progress.joint3_complete;
+      progress.complete =
+        progress.joint2_complete &&
+        progress.joint3_complete &&
+        progress.joint4_complete;
       return progress;
     }
 
@@ -2178,14 +2643,12 @@ private:
     }
     progress.joint4_target_rad += gripper_down_joint4_offset_rad_;
     progress.joint4_target_rad = clampValue(
-      progress.joint4_target_rad,
-      joint_pregrasp_min_positions_[3],
-      joint_pregrasp_max_positions_[3]);
+      progress.joint4_target_rad, joint_pregrasp_min_positions_[3], joint_pregrasp_max_positions_[3]);
     progress.joint4_error_rad = progress.joint4_target_rad - current[3];
     progress.joint4_complete =
-      progress.joint3_complete &&
+      progress.joint3_complete && 
       std::abs(progress.joint4_error_rad) <= eef_forward_joint4_finish_tolerance_rad_;
-    progress.complete = progress.joint3_complete && progress.joint4_complete;
+    progress.complete = progress.joint2_complete && progress.joint3_complete && progress.joint4_complete;
     return progress;
   }
 
@@ -2202,6 +2665,9 @@ private:
   {
     std::ostringstream out;
     out << " joint_progress_available=" << (progress.available ? "true" : "false")
+        << " joint2_progress=" << progress.joint2_progress_rad
+        << "/" << progress.joint2_required_rad
+        << " joint2_complete=" << (progress.joint2_complete ? "true" : "false")
         << " joint3_progress=" << progress.joint3_progress_rad
         << "/" << progress.joint3_required_rad
         << " joint3_complete=" << (progress.joint3_complete ? "true" : "false")
@@ -2212,17 +2678,36 @@ private:
     return out.str();
   }
 
+  double pregraspToolPitchTargetRad() const
+  {
+    return normalizeAngle(
+      joint_pregrasp_ready_positions_[1] +
+      joint_pregrasp_ready_positions_[2] +
+      joint_pregrasp_ready_positions_[3] +
+      gripper_down_joint4_offset_rad_);
+  }
+
+  double joint4ForPregraspToolPitch(
+    const std::array<double, 4> & target,
+    double desired_tool_pitch) const
+  {
+    return normalizeAngle(desired_tool_pitch - target[1] - target[2]);
+  }
+
   std::array<double, 4> jointPregraspControllerTargetFromCurrent(
     const std::array<double, 4> & current) const
   {
+    (void)current;
+
     std::array<double, 4> target{};
     for (std::size_t i = 0; i < target.size(); ++i) {
       target[i] = joint_pregrasp_ready_positions_[i];
     }
-    if (joint_pregrasp_preserve_gripper_roll_) {
-      target[3] = joint4ForPreservedGripperRoll(current, target);
-    }
-    target[3] += gripper_down_joint4_offset_rad_;
+    const double desired_tool_pitch = pregraspToolPitchTargetRad();
+    const double desired_joint4 =
+      joint4ForPregraspToolPitch(target, desired_tool_pitch);
+    target[3] = current[3] +
+      clampStep(desired_joint4 - current[3], joint_pregrasp_joint4_max_step_rad_);
     return clampJointPregraspTarget(target);
   }
 
@@ -2237,6 +2722,58 @@ private:
     return clampJointPregraspTarget(target);
   }
 
+  std::array<double, 4> jointPregraspControllerStepTarget(
+    const std::array<double, 4> & current,
+    const std::array<double, 4> & final_target,
+    bool * joint3_step_active = nullptr) const
+  {
+    if (joint3_step_active) {
+      *joint3_step_active = false;
+    }
+
+    const double desired_tool_pitch = pregraspToolPitchTargetRad();
+
+    std::array<double, 4> target = final_target;
+    const double joint3_delta = final_target[2] - current[2];
+    const double joint3_abs_delta = std::abs(joint3_delta);
+
+    if (joint3_abs_delta > joint_pregrasp_tolerance_rad_) {
+      const double joint3_step =
+        joint_pregrasp_joint3_max_step_rad_ > 1.0e-9 ?
+        std::min(joint3_abs_delta, joint_pregrasp_joint3_max_step_rad_) :
+        joint3_abs_delta;
+
+      const double ratio =
+        clampValue(joint3_step / joint3_abs_delta, 0.0, 1.0);
+
+      for (std::size_t i = 0; i < target.size(); ++i) {
+        target[i] = current[i] + (final_target[i] - current[i]) * ratio;
+      }
+      target[1] = current[1] +
+        clampStep(target[1] - current[1], joint_pregrasp_joint2_max_step_rad_);
+      const double desired_joint4 =
+        joint4ForPregraspToolPitch(target, desired_tool_pitch);
+      target[3] = current[3] +
+        clampStep(desired_joint4 - current[3], joint_pregrasp_joint4_max_step_rad_);
+
+      if (joint3_step_active) {
+        *joint3_step_active = true;
+      }
+
+      return clampJointPregraspTarget(target);
+    }
+
+    target = final_target;
+    target[1] = current[1] +
+      clampStep(final_target[1] - current[1], joint_pregrasp_joint2_max_step_rad_);
+    const double desired_joint4 =
+      joint4ForPregraspToolPitch(target, desired_tool_pitch);
+    target[3] = current[3] +
+      clampStep(desired_joint4 - current[3], joint_pregrasp_joint4_max_step_rad_);
+
+    return clampJointPregraspTarget(target);
+  }
+
   std::array<double, 4> jointNudgeRawTargetFromControllerTarget(
     const std::array<double, 4> & current,
     const std::array<double, 4> & controller_target) const
@@ -2247,6 +2784,7 @@ private:
     }
     target[0] = clampValue(target[0], joint_pregrasp_min_positions_[0], joint_pregrasp_max_positions_[0]);
     target[1] = clampValue(target[1], joint_pregrasp_min_positions_[1], joint_pregrasp_max_positions_[1]);
+    target[2] = clampValue(target[2], joint_pregrasp_min_positions_[2], joint_pregrasp_max_positions_[2]);
     target[3] = clampValue(target[3], joint_pregrasp_min_positions_[3], joint_pregrasp_max_positions_[3]);
     return target;
   }
@@ -2448,7 +2986,7 @@ private:
     eef_forward_start_x_m_ = 0.0;
     eef_forward_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     eef_forward_start_joint_positions_.reset();
-    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    eef_forward_last_joint_nudge_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     front_bbox_area_at_eef_forward_start_.reset();
     eef_bbox_area_at_eef_forward_start_.reset();
   }
@@ -2461,6 +2999,7 @@ private:
     const geometry_msgs::msg::TransformStamped & eef_tf)
   {
     safety_abort_latched_ = true;
+    safety_abort_ignore_reported_ = false;
     active_ = false;
     done_ = false;
     close_sent_ = false;
@@ -2480,6 +3019,9 @@ private:
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
     handoff_stay_controller_target_.reset();
+    handoff_joint1_target_rad_.reset();
+    handoff_joint1_centering_ = false;
+    handoff_joint1_centered_for_rotate_ = false;
     publishStop();
     publishBaseStop();
     publishBaseHold(true);
@@ -2594,7 +3136,7 @@ private:
     twist_pub_->publish(cmd);
   }
 
-  bool publishEefForwardJointNudge(
+  bool publishEefForwardAnalyticIkNudge(
     const RpyError & rpy_error,
     bool allow_after_joint3_complete)
   {
@@ -2613,120 +3155,138 @@ private:
       return false;
     }
 
-    std::array<double, 4> controller_target = *current;
     if (!eef_forward_start_joint_positions_) {
       eef_forward_start_joint_positions_ = *current;
     }
-
+    const auto & start = *eef_forward_start_joint_positions_;
     const auto progress = eefForwardJointProgressFromCurrent(*current);
+
+    const PlanarIkPose start_pose = eefForwardIkPoseFromJoints(start);
+    const PlanarIkPose current_pose = eefForwardIkPoseFromJoints(*current);
+    const double current_advance_m =
+      eef_forward_distance_m_ > 1.0e-6 ?
+      clampValue(current_pose.x - start_pose.x, 0.0, eef_forward_distance_m_) :
+      0.0;
+    const double current_progress_ratio =
+      eef_forward_distance_m_ > 1.0e-6 ?
+      clampValue(current_advance_m / eef_forward_distance_m_, 0.0, 1.0) :
+      1.0;
+    const double elapsed_s =
+      eef_forward_start_stamp_.nanoseconds() == 0 ?
+      0.0 :
+      (stamp - eef_forward_start_stamp_).seconds();
+    const double time_progress_ratio = eef_forward_bezier_total_duration_s_ > 1.0e-6 ?
+      clampValue(elapsed_s / eef_forward_bezier_total_duration_s_, 0.0, 1.0) :
+      1.0;
+    const double target_progress_ratio = clampValue(
+      std::max(current_progress_ratio + eef_forward_bezier_progress_step_, time_progress_ratio),
+      0.0,
+      1.0);
+    const double target_advance_m = eef_forward_distance_m_ * target_progress_ratio;
+
+    const auto ik = solveEefForwardPlanarIk(start, *current, target_advance_m);
+    const double eased_progress = bezierEase01(target_progress_ratio);
+    const double joint2_total_direction =
+      eef_forward_joint2_delta_rad_ < 0.0 ? -1.0 : 1.0;
     const double joint3_direction = eefForwardJoint3Direction();
-    const double joint3_remaining = std::max(
-      0.0, progress.joint3_required_rad - progress.joint3_progress_rad);
-    const bool staged_joint4 = eef_forward_joint4_after_joint3_complete_;
-    const bool defer_joint4 = staged_joint4 && !progress.joint3_complete;
-    std::string joint_stage = defer_joint4 ? "joint2,joint3" : "joint4";
+    std::array<double, 4> coupled_waypoint = start;
+    coupled_waypoint[1] = start[1] +
+      joint2_total_direction * std::abs(eef_forward_bezier_joint2_total_delta_rad_) * eased_progress;
+    coupled_waypoint[2] = start[2] +
+      joint3_direction * std::abs(eef_forward_bezier_joint3_total_delta_rad_) * eased_progress;
+    coupled_waypoint[3] = start[3] -
+      ((coupled_waypoint[1] - start[1]) + (coupled_waypoint[2] - start[2]));
+    coupled_waypoint = clampJointPregraspTarget(coupled_waypoint);
 
-    if (
-      progress.available && progress.complete && !staged_joint4 &&
-      !allow_after_joint3_complete)
-    {
-      publishStop();
-      eef_forward_last_joint_nudge_stamp_ = stamp;
-      std::ostringstream status;
-      status << "eef forward joint nudge skipped: arm extension already complete"
-             << " current=" << formatJointArray(*current)
-             << formatEefForwardJointProgress(progress)
-             << " duration=" << eef_forward_joint_nudge_duration_s_
-             << " configured_period=" << eef_forward_joint_nudge_period_s_
-             << " effective_period=" << effective_nudge_period_s
-             << poseStatusSuffix();
-      publishStatus(status.str());
-      return true;
-    }
-
-    const bool continue_joint3_after_required =
-      allow_after_joint3_complete && progress.available && progress.joint3_complete;
-
-    if (!staged_joint4 || !progress.joint3_complete || continue_joint3_after_required) {
-      if (continue_joint3_after_required) {
-        controller_target[1] = (*current)[1];
-      } else {
-        controller_target[1] = stepJointWithoutReversingTowardLimit(
-          (*current)[1],
-          eef_forward_joint2_delta_rad_,
-          joint_pregrasp_min_positions_[1],
-          joint_pregrasp_max_positions_[1]);
+    std::array<double, 4> synchronized_ik_target = ik.controller_target;
+    bool ik_joint_sync_fill = false;
+    std::string ik_joint_sync_reason = "none";
+    for (std::size_t i = 1; i <= 3; ++i) {
+      const double ik_delta = synchronized_ik_target[i] - (*current)[i];
+      const double coupled_delta = coupled_waypoint[i] - (*current)[i];
+      const bool coupled_active = std::abs(coupled_delta) > 1.0e-6;
+      const bool ik_missing = std::abs(ik_delta) < 1.0e-6;
+      const bool ik_opposes_coupled =
+        coupled_active && !ik_missing && ik_delta * coupled_delta < 0.0;
+      if (coupled_active && (ik_missing || ik_opposes_coupled)) {
+        synchronized_ik_target[i] = coupled_waypoint[i];
+        ik_joint_sync_fill = true;
+        if (ik_joint_sync_reason == "none") {
+          ik_joint_sync_reason.clear();
+        } else {
+          ik_joint_sync_reason += ",";
+        }
+        ik_joint_sync_reason += arm_joint_names_[i];
+        ik_joint_sync_reason += ik_missing ? ":missing" : ":opposite";
       }
-      const double joint3_step = staged_joint4 ?
-        std::min(std::abs(eef_forward_joint3_delta_rad_), joint3_remaining) :
-        std::abs(eef_forward_joint3_delta_rad_);
-      controller_target[2] = (*current)[2] + joint3_direction * joint3_step;
-      if (!staged_joint4) {
-        joint_stage = continue_joint3_after_required ? "joint3,joint4" : "joint2,joint3,joint4";
-      }
-    } else {
-      controller_target[1] = (*current)[1];
-      controller_target[2] = (*current)[2];
     }
+    const std::string ik_monotonic_hold_reason =
+      enforceEefForwardMonotonicTarget(*current, start, coupled_waypoint, synchronized_ik_target);
 
-    double unclamped_joint4_target = (*current)[3];
-    double delta_limited_joint4_target = (*current)[3];
-    bool joint4_delta_limit_active = false;
-    bool joint4_target_past_ground_limit = false;
-    bool joint4_ground_limit_active = false;
-    if (defer_joint4) {
+    // std::array<double, 4> controller_target = *current;
+    // controller_target[1] = (*current)[1] + clampStep(
+    //   synchronized_ik_target[1] - (*current)[1],
+    //   eef_forward_bezier_joint2_max_step_rad_);
+    // controller_target[2] = (*current)[2] + clampStep(
+    //   synchronized_ik_target[2] - (*current)[2],
+    //   eef_forward_bezier_joint3_max_step_rad_);
+    // controller_target[3] = (*current)[3] + clampStep(
+    //   coupled_waypoint[3] - (*current)[3],
+    //   eef_forward_bezier_joint4_max_step_rad_);
+
+    std::array<double, 4> controller_target = *current;
+
+    const double next_joint2 = (*current)[1] + clampStep(
+      synchronized_ik_target[1] - (*current)[1],
+      eef_forward_bezier_joint2_max_step_rad_);
+
+    const double next_joint3 = (*current)[2] + clampStep(
+      synchronized_ik_target[2] - (*current)[2],
+      eef_forward_bezier_joint3_max_step_rad_);
+
+    controller_target[1] = next_joint2;
+    controller_target[2] = next_joint3;
+
+    const bool joint2_or_joint3_active =
+      std::abs(next_joint2 - (*current)[1]) > 1.0e-6 ||
+      std::abs(next_joint3 - (*current)[2]) > 1.0e-6;
+
+    if (joint2_or_joint3_active) {
+      controller_target[3] = (*current)[3] + clampStep(
+        coupled_waypoint[3] - (*current)[3],
+        eef_forward_bezier_joint4_max_step_rad_);
+    } 
+    else {
       controller_target[3] = (*current)[3];
-    } else {
-      if (staged_joint4) {
-        controller_target[3] = progress.joint4_target_rad;
-      } else if (joint_pregrasp_preserve_gripper_roll_) {
-        controller_target[3] = joint4ForPreservedEefForwardRoll(*current, controller_target);
-      }
-      if (!staged_joint4) {
-        controller_target[3] += gripper_down_joint4_offset_rad_;
-      }
-      unclamped_joint4_target = controller_target[3];
-
-      if (eef_forward_joint4_max_delta_rad_ > 0.0) {
-        const double joint4_delta = controller_target[3] - (*current)[3];
-        const double limited_joint4_delta = clampValue(
-          joint4_delta,
-          -eef_forward_joint4_max_delta_rad_,
-          eef_forward_joint4_max_delta_rad_);
-        joint4_delta_limit_active = std::abs(limited_joint4_delta - joint4_delta) > 1.0e-9;
-        controller_target[3] = (*current)[3] + limited_joint4_delta;
-      }
-      delta_limited_joint4_target = controller_target[3];
-      joint4_target_past_ground_limit =
-        eef_forward_joint4_down_positive_ ?
-        controller_target[3] > eef_forward_joint4_ground_parallel_limit_rad_ :
-        controller_target[3] < eef_forward_joint4_ground_parallel_limit_rad_;
-      const bool joint4_near_or_past_ground_limit =
-        eef_forward_joint4_down_positive_ ?
-        (*current)[3] >=
-        eef_forward_joint4_ground_parallel_limit_rad_ -
-        eef_forward_joint4_ground_limit_tolerance_rad_ :
-        (*current)[3] <=
-        eef_forward_joint4_ground_parallel_limit_rad_ +
-        eef_forward_joint4_ground_limit_tolerance_rad_;
-      joint4_ground_limit_active =
-        joint4_target_past_ground_limit || joint4_near_or_past_ground_limit;
-      if (joint4_target_past_ground_limit) {
-        controller_target[3] = joint4_near_or_past_ground_limit ?
-          (*current)[3] :
-          eef_forward_joint4_ground_parallel_limit_rad_;
-      }
     }
-    controller_target[0] =
-      clampValue(controller_target[0], joint_pregrasp_min_positions_[0], joint_pregrasp_max_positions_[0]);
-    controller_target[3] =
-      clampValue(controller_target[3], joint_pregrasp_min_positions_[3], joint_pregrasp_max_positions_[3]);
+
+    controller_target = clampJointPregraspTarget(controller_target);
+    const std::string controller_monotonic_hold_reason =
+      enforceEefForwardMonotonicTarget(*current, start, coupled_waypoint, controller_target);
+
     const auto raw_target =
       jointNudgeRawTargetFromControllerTarget(*current, controller_target);
     const double controller_joint2_delta = controller_target[1] - (*current)[1];
     const double controller_joint3_delta = controller_target[2] - (*current)[2];
     const double controller_joint4_delta = controller_target[3] - (*current)[3];
     const double raw_joint3_delta = raw_target[2] - (*current)[2];
+
+    const bool joint2_active = std::abs(controller_joint2_delta) > 1.0e-6;
+    const bool joint3_active = std::abs(controller_joint3_delta) > 1.0e-6;
+    const bool joint4_active = std::abs(controller_joint4_delta) > 1.0e-6;
+    std::string joint_stage;
+    if (joint2_active) {
+      joint_stage += "joint2";
+    }
+    if (joint3_active) {
+      joint_stage += joint_stage.empty() ? "joint3" : ",joint3";
+    }
+    if (joint4_active) {
+      joint_stage += joint_stage.empty() ? "joint4" : ",joint4";
+    }
+    if (joint_stage.empty()) {
+      joint_stage = "none";
+    }
 
     trajectory_msgs::msg::JointTrajectory msg;
     msg.header.stamp = stamp;
@@ -2736,38 +3296,45 @@ private:
     eef_forward_last_joint_nudge_stamp_ = stamp;
 
     std::ostringstream status;
-    status << "eef forward joint nudge: current=" << formatJointArray(*current)
-           << " raw_target=" << formatJointArray(raw_target)
+    status << "eef forward analytic ik nudge: current=" << formatJointArray(*current)
+           << " start=" << formatJointArray(start)
+           << " ik_solution=" << formatJointArray(ik.controller_target)
+           << " synchronized_ik_target=" << formatJointArray(synchronized_ik_target)
+           << " coupled_waypoint=" << formatJointArray(coupled_waypoint)
            << " controller_target=" << formatJointArray(controller_target)
+           << " raw_target=" << formatJointArray(raw_target)
            << " simultaneous_joints=" << joint_stage
+           << " ik_joint_sync_fill=" << (ik_joint_sync_fill ? "true" : "false")
+           << " ik_joint_sync_reason=" << ik_joint_sync_reason
+           << " ik_monotonic_hold=" << ik_monotonic_hold_reason
+           << " controller_monotonic_hold=" << controller_monotonic_hold_reason
            << " allow_after_joint3_complete="
            << (allow_after_joint3_complete ? "true" : "false")
-           << " continue_joint3_after_required="
-           << (continue_joint3_after_required ? "true" : "false")
-           << " joint4_deferred_until_joint3_complete="
-           << (defer_joint4 ? "true" : "false")
+           << " target_advance=" << target_advance_m
+           << "/" << eef_forward_distance_m_
+           << " progress=(" << current_progress_ratio << " -> "
+           << target_progress_ratio << ")"
+           << " elapsed=" << elapsed_s
+           << "/" << eef_forward_bezier_total_duration_s_
+           << " ik_target=(x=" << ik.target_pose.x
+           << ", z=" << ik.target_pose.z
+           << ", pitch=" << ik.target_pose.pitch << ")"
+           << " ik_solved=(x=" << ik.solved_pose.x
+           << ", z=" << ik.solved_pose.z
+           << ", pitch=" << ik.solved_pose.pitch << ")"
+           << " ik_error=" << ik.error_norm
+           << " ik_reason=" << ik.reason
+           << " ik_iterations=" << ik.iterations
            << formatEefForwardJointProgress(progress)
-           << " joint3_remaining=" << joint3_remaining
            << " controller_joint2_delta=" << controller_joint2_delta
            << " controller_joint3_delta=" << controller_joint3_delta
            << " controller_joint4_delta=" << controller_joint4_delta
            << " raw_joint3_delta=" << raw_joint3_delta
-           << " roll_proxy_weights=(" << eef_forward_roll_joint2_weight_ << ", "
-           << eef_forward_roll_joint3_weight_ << ", "
-           << eef_forward_roll_joint4_weight_ << ")"
-           << " joint4_rpy_feedback_disabled=true"
-           << " joint4_roll_feedback=0"
-           << " joint4_down_offset=" << gripper_down_joint4_offset_rad_
-           << " joint4_max_delta=" << eef_forward_joint4_max_delta_rad_
-           << " joint4_delta_limit_active="
-           << (joint4_delta_limit_active ? "true" : "false")
-           << " joint4_ground_parallel_limit=" << eef_forward_joint4_ground_parallel_limit_rad_
-           << " joint4_ground_limit_tolerance=" << eef_forward_joint4_ground_limit_tolerance_rad_
-           << " joint4_ground_limit_active=" << (joint4_ground_limit_active ? "true" : "false")
-           << " joint4_target_past_ground_limit="
-           << (joint4_target_past_ground_limit ? "true" : "false")
-           << " joint4_unclamped_target=" << unclamped_joint4_target
-           << " joint4_delta_limited_target=" << delta_limited_joint4_target
+           << " joint3_reverse="
+           << (joint_pregrasp_reverse_joint3_delta_ ? "true" : "false")
+           << " max_step=(" << eef_forward_bezier_joint2_max_step_rad_
+           << ", " << eef_forward_bezier_joint3_max_step_rad_
+           << ", " << eef_forward_bezier_joint4_max_step_rad_ << ")"
            << " rpy_roll_err=" << rpy_error.roll
            << " rpy_frame=" << rpyControlFrame()
            << " duration=" << eef_forward_joint_nudge_duration_s_
@@ -2776,6 +3343,180 @@ private:
            << poseStatusSuffix();
     publishStatus(status.str());
     return true;
+  }
+
+  bool publishEefForwardBezierIkNudge(
+    const RpyError & rpy_error,
+    bool allow_after_joint3_complete)
+  {
+    const auto stamp = now();
+    const double effective_nudge_period_s = std::max(
+      eef_forward_joint_nudge_period_s_,
+      eef_forward_joint_nudge_duration_s_);
+    if (eef_forward_last_joint_nudge_stamp_.nanoseconds() != 0 &&
+        (stamp - eef_forward_last_joint_nudge_stamp_).seconds() <
+        effective_nudge_period_s) {
+      return true;
+    }
+
+    const auto current = latestArmJointPositions();
+    if (!current) {
+      return false;
+    }
+
+    if (!eef_forward_start_joint_positions_) {
+      eef_forward_start_joint_positions_ = *current;
+    }
+    const auto & start = *eef_forward_start_joint_positions_;
+    const auto progress = eefForwardJointProgressFromCurrent(*current);
+
+    const double joint2_total_direction =
+      eef_forward_joint2_delta_rad_ < 0.0 ? -1.0 : 1.0;
+    const double joint3_direction = eefForwardJoint3Direction();
+    std::array<double, 4> controller_goal = start;
+    controller_goal[1] = start[1] +
+      joint2_total_direction * std::abs(eef_forward_bezier_joint2_total_delta_rad_);
+    controller_goal[2] = start[2] +
+      joint3_direction * std::abs(eef_forward_bezier_joint3_total_delta_rad_);
+    if (eef_forward_bezier_preserve_roll_ && joint_pregrasp_preserve_gripper_roll_) {
+      controller_goal[3] = joint4ForPreservedEefForwardRoll(start, controller_goal);
+    }
+    controller_goal[0] =
+      clampValue(controller_goal[0], joint_pregrasp_min_positions_[0], joint_pregrasp_max_positions_[0]);
+    controller_goal[1] =
+      clampValue(controller_goal[1], joint_pregrasp_min_positions_[1], joint_pregrasp_max_positions_[1]);
+    controller_goal[2] =
+      clampValue(controller_goal[2], joint_pregrasp_min_positions_[2], joint_pregrasp_max_positions_[2]);
+    controller_goal[3] =
+      clampValue(controller_goal[3], joint_pregrasp_min_positions_[3], joint_pregrasp_max_positions_[3]);
+
+    const double joint3_total = std::abs(controller_goal[2] - start[2]);
+    const double joint3_progress_ratio = joint3_total > 1.0e-6 ?
+      clampValue(
+        joint3_direction * ((*current)[2] - start[2]) / joint3_total,
+        0.0,
+        1.0) :
+      1.0;
+    const double elapsed_s =
+      eef_forward_start_stamp_.nanoseconds() == 0 ?
+      0.0 :
+      (stamp - eef_forward_start_stamp_).seconds();
+    const double time_progress_ratio = eef_forward_bezier_total_duration_s_ > 1.0e-6 ?
+      clampValue(elapsed_s / eef_forward_bezier_total_duration_s_, 0.0, 1.0) :
+      1.0;
+    const double base_progress_ratio =
+      std::max(joint3_progress_ratio, time_progress_ratio);
+    const double target_progress_ratio = clampValue(
+      base_progress_ratio + eef_forward_bezier_progress_step_,
+      0.0,
+      1.0);
+    const double eased = bezierEase01(target_progress_ratio);
+
+    std::array<double, 4> bezier_waypoint = start;
+    for (std::size_t i = 0; i < bezier_waypoint.size(); ++i) {
+      bezier_waypoint[i] = start[i] + (controller_goal[i] - start[i]) * eased;
+    }
+
+    std::array<double, 4> controller_target = *current;
+    controller_target[1] = (*current)[1] + clampStep(
+      bezier_waypoint[1] - (*current)[1],
+      eef_forward_bezier_joint2_max_step_rad_);
+    controller_target[2] = (*current)[2] + clampStep(
+      bezier_waypoint[2] - (*current)[2],
+      eef_forward_bezier_joint3_max_step_rad_);
+    controller_target[3] = (*current)[3] + clampStep(
+      bezier_waypoint[3] - (*current)[3],
+      eef_forward_bezier_joint4_max_step_rad_);
+    controller_target[0] =
+      clampValue(controller_target[0], joint_pregrasp_min_positions_[0], joint_pregrasp_max_positions_[0]);
+    controller_target[1] =
+      clampValue(controller_target[1], joint_pregrasp_min_positions_[1], joint_pregrasp_max_positions_[1]);
+    controller_target[2] =
+      clampValue(controller_target[2], joint_pregrasp_min_positions_[2], joint_pregrasp_max_positions_[2]);
+    controller_target[3] =
+      clampValue(controller_target[3], joint_pregrasp_min_positions_[3], joint_pregrasp_max_positions_[3]);
+    const std::string controller_monotonic_hold_reason =
+      enforceEefForwardMonotonicTarget(*current, start, bezier_waypoint, controller_target);
+
+    const auto raw_target =
+      jointNudgeRawTargetFromControllerTarget(*current, controller_target);
+    const double controller_joint2_delta = controller_target[1] - (*current)[1];
+    const double controller_joint3_delta = controller_target[2] - (*current)[2];
+    const double controller_joint4_delta = controller_target[3] - (*current)[3];
+    const double raw_joint3_delta = raw_target[2] - (*current)[2];
+
+    const bool joint2_active = std::abs(controller_joint2_delta) > 1.0e-6;
+    const bool joint3_active = std::abs(controller_joint3_delta) > 1.0e-6;
+    const bool joint4_active = std::abs(controller_joint4_delta) > 1.0e-6;
+    std::string joint_stage;
+    if (joint2_active) {
+      joint_stage += "joint2";
+    }
+    if (joint3_active) {
+      joint_stage += joint_stage.empty() ? "joint3" : ",joint3";
+    }
+    if (joint4_active) {
+      joint_stage += joint_stage.empty() ? "joint4" : ",joint4";
+    }
+    if (joint_stage.empty()) {
+      joint_stage = "none";
+    }
+
+    trajectory_msgs::msg::JointTrajectory msg;
+    msg.header.stamp = stamp;
+    msg.joint_names.assign(arm_joint_names_.begin(), arm_joint_names_.end());
+    appendJointTrajectoryPoint(msg, raw_target, eef_forward_joint_nudge_duration_s_);
+    joint_trajectory_pub_->publish(msg);
+    eef_forward_last_joint_nudge_stamp_ = stamp;
+
+    std::ostringstream status;
+    status << "eef forward bezier ik nudge: current=" << formatJointArray(*current)
+           << " start=" << formatJointArray(start)
+           << " controller_goal=" << formatJointArray(controller_goal)
+           << " bezier_waypoint=" << formatJointArray(bezier_waypoint)
+           << " raw_target=" << formatJointArray(raw_target)
+           << " controller_target=" << formatJointArray(controller_target)
+           << " simultaneous_joints=" << joint_stage
+           << " controller_monotonic_hold=" << controller_monotonic_hold_reason
+           << " allow_after_joint3_complete="
+           << (allow_after_joint3_complete ? "true" : "false")
+           << " progress=(" << base_progress_ratio << " -> "
+           << target_progress_ratio << ", eased=" << eased << ")"
+           << " elapsed=" << elapsed_s
+           << "/" << eef_forward_bezier_total_duration_s_
+           << formatEefForwardJointProgress(progress)
+           << " controller_joint2_delta=" << controller_joint2_delta
+           << " controller_joint3_delta=" << controller_joint3_delta
+           << " controller_joint4_delta=" << controller_joint4_delta
+           << " raw_joint3_delta=" << raw_joint3_delta
+           << " max_step=(" << eef_forward_bezier_joint2_max_step_rad_
+           << ", " << eef_forward_bezier_joint3_max_step_rad_
+           << ", " << eef_forward_bezier_joint4_max_step_rad_ << ")"
+           << " preserve_roll="
+           << (eef_forward_bezier_preserve_roll_ ? "true" : "false")
+           << " rpy_roll_err=" << rpy_error.roll
+           << " rpy_frame=" << rpyControlFrame()
+           << " duration=" << eef_forward_joint_nudge_duration_s_
+           << " configured_period=" << eef_forward_joint_nudge_period_s_
+           << " effective_period=" << effective_nudge_period_s
+           << poseStatusSuffix();
+    publishStatus(status.str());
+    return true;
+  }
+
+  bool publishEefForwardJointNudge(
+    const RpyError & rpy_error,
+    bool allow_after_joint3_complete)
+  {
+    if (eef_forward_use_analytic_ik_) {
+      return publishEefForwardAnalyticIkNudge(rpy_error, allow_after_joint3_complete);
+    }
+    if (eef_forward_use_bezier_ik_) {
+      return publishEefForwardBezierIkNudge(rpy_error, allow_after_joint3_complete);
+    }
+
+    publishStatus("eef forward joint nudge disabled: legacy direct joint-delta path is commented out");
+    return false;
   }
 
   bool updateJointPregrasp()
@@ -2791,17 +3532,56 @@ private:
         joint_pregrasp_hold_current_duration_s_ +
         joint_pregrasp_move_duration_s_ +
         joint_pregrasp_settle_s_;
+
       const auto current = latestArmJointPositions();
-      const bool can_check_reached = current && joint_pregrasp_controller_target_;
-      const double max_error = can_check_reached ?
-        maxJointError(*current, *joint_pregrasp_controller_target_) : -1.0;
-      if (elapsed_s >= wait_s && can_check_reached &&
-          max_error <= joint_pregrasp_tolerance_rad_) {
+      const bool can_check_reached =
+        current && joint_pregrasp_controller_target_;
+
+      double max_error = -1.0;
+      bool pregrasp_reached = false;
+
+      if (can_check_reached) {
+        const auto final_errors =
+          jointErrors(*current, *joint_pregrasp_controller_target_);
+
+        const bool joint1_reached =
+          std::abs(final_errors[0]) <= joint_pregrasp_tolerance_rad_;
+        const bool joint2_reached =
+          std::abs(final_errors[1]) <= joint_pregrasp_tolerance_rad_;
+        const bool joint3_reached =
+          std::abs(final_errors[2]) <= joint_pregrasp_tolerance_rad_;
+
+        bool joint4_step_reached = true;
+        double joint4_step_error = 0.0;
+
+        if (joint_pregrasp_controller_step_target_) {
+          joint4_step_error =
+            (*joint_pregrasp_controller_step_target_)[3] - (*current)[3];
+          joint4_step_reached =
+            std::abs(joint4_step_error) <= joint_pregrasp_tolerance_rad_;
+        }
+
+        max_error = std::max({
+          std::abs(final_errors[0]),
+          std::abs(final_errors[1]),
+          std::abs(final_errors[2]),
+          std::abs(joint4_step_error)
+        });
+
+        pregrasp_reached =
+          joint1_reached &&
+          joint2_reached &&
+          joint3_reached &&
+          joint4_step_reached;
+      }
+
+      if (elapsed_s >= wait_s && can_check_reached && pregrasp_reached) {
         joint_pregrasp_done_ = true;
         std::ostringstream status;
-        status << "joint pregrasp complete; max_joint_err=" << max_error
-               << " <= " << joint_pregrasp_tolerance_rad_
-               << "; switching to EEF refinement";
+        status << "joint pregrasp complete; primary joints reached and joint4 step reached"
+              << " max_checked_err=" << max_error
+              << " <= " << joint_pregrasp_tolerance_rad_
+              << "; switching to EEF refinement";
         publishStatus(status.str(), true);
         return true;
       }
@@ -2809,10 +3589,15 @@ private:
       if (elapsed_s >= wait_s && can_check_reached &&
           (stamp - joint_pregrasp_last_publish_stamp_).seconds() >=
           joint_pregrasp_republish_period_s_) {
+        bool joint3_step_active = false;
+        const auto controller_step_target =
+          jointPregraspControllerStepTarget(
+          *current, *joint_pregrasp_controller_target_, &joint3_step_active);
         const auto raw_target =
-          jointPregraspRawTargetFromControllerTarget(*current, *joint_pregrasp_controller_target_);
+          jointPregraspRawTargetFromControllerTarget(*current, controller_step_target);
         publishJointPregraspTrajectory(*current, raw_target);
         joint_pregrasp_target_ = raw_target;
+        joint_pregrasp_controller_step_target_ = controller_step_target;
         joint_pregrasp_last_publish_stamp_ = stamp;
       }
 
@@ -2826,7 +3611,17 @@ private:
                << " joint_err=" << formatJointArray(errors)
                << " current=" << formatJointArray(*current)
                << " controller_target=" << formatJointArray(*joint_pregrasp_controller_target_)
+               << " joint3_remaining="
+               << ((*joint_pregrasp_controller_target_)[2] - (*current)[2])
+               << " joint3_max_step=" << joint_pregrasp_joint3_max_step_rad_
                << poseStatusSuffix();
+        if (joint_pregrasp_controller_step_target_) {
+          const auto step_errors =
+            jointErrors(*current, *joint_pregrasp_controller_step_target_);
+          status << " controller_step_target="
+                 << formatJointArray(*joint_pregrasp_controller_step_target_)
+                 << " step_joint_err=" << formatJointArray(step_errors);
+        }
         if (joint_pregrasp_target_) {
           status << " raw_target=" << formatJointArray(*joint_pregrasp_target_);
         }
@@ -2844,12 +3639,16 @@ private:
     }
 
     const auto controller_target = jointPregraspControllerTargetFromCurrent(*current);
+    bool joint3_step_active = false;
+    const auto controller_step_target =
+      jointPregraspControllerStepTarget(*current, controller_target, &joint3_step_active);
     const auto raw_target =
-      jointPregraspRawTargetFromControllerTarget(*current, controller_target);
+      jointPregraspRawTargetFromControllerTarget(*current, controller_step_target);
     publishJointPregraspTrajectory(*current, raw_target);
     joint_pregrasp_sent_ = true;
     joint_pregrasp_target_ = raw_target;
     joint_pregrasp_controller_target_ = controller_target;
+    joint_pregrasp_controller_step_target_ = controller_step_target;
     joint_pregrasp_start_stamp_ = stamp;
     joint_pregrasp_last_publish_stamp_ = stamp;
     object_pregrasp_horizontal_done_ = true;
@@ -2858,6 +3657,9 @@ private:
     status << "moving arm to joint pregrasp: current=" << formatJointArray(*current)
            << " raw_target=" << formatJointArray(raw_target)
            << " controller_target=" << formatJointArray(controller_target)
+           << " controller_step_target=" << formatJointArray(controller_step_target)
+           << " joint3_step_active=" << (joint3_step_active ? "true" : "false")
+           << " joint3_max_step=" << joint_pregrasp_joint3_max_step_rad_
            << " preserve_gripper_roll="
            << (joint_pregrasp_preserve_gripper_roll_ ? "true" : "false")
            << " pregrasp_roll_weights=(" << pregrasp_roll_joint2_weight_ << ", "
@@ -3181,12 +3983,12 @@ private:
         setBlockReason(block_reason, "camera info on " + camera_info_topic_);
         return std::nullopt;
       }
-      if (!latest_depth_) {
-        setBlockReason(block_reason, "depth image on " + depth_topic_);
+      if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
+        setBlockReason(block_reason, "depth disabled after 0.47m handoff; using color triangulation");
         return std::nullopt;
       }
-      if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
-        setBlockReason(block_reason, "color triangulation after minimum depth");
+      if (!latest_depth_) {
+        setBlockReason(block_reason, "depth image on " + depth_topic_);
         return std::nullopt;
       }
       bbox = *latest_bbox_;
@@ -3233,9 +4035,10 @@ private:
       return std::nullopt;
     }
 
-    auto depth_m = robustDepthInBbox(*depth, info, bbox);
+    std::string depth_reject_reason;
+    auto depth_m = robustDepthInBbox(*depth, info, bbox, &depth_reject_reason);
     if (!depth_m) {
-      depth_m = medianDepthAt(*depth, info, u, v);
+      depth_m = medianDepthAt(*depth, info, u, v, &depth_reject_reason);
     }
     if (!depth_m) {
       if (use_color_triangulation_after_min_depth_) {
@@ -3271,6 +4074,9 @@ private:
       std::ostringstream reason;
       reason << "valid depth inside bbox in ["
              << min_valid_depth_m_ << ", " << max_valid_depth_m_ << "] m";
+      if (!depth_reject_reason.empty()) {
+        reason << "; " << depth_reject_reason;
+      }
       setBlockReason(block_reason, reason.str());
       return std::nullopt;
     }
@@ -3316,7 +4122,8 @@ private:
     const sensor_msgs::msg::Image & depth,
     const CameraInfo & info,
     double color_u,
-    double color_v) const
+    double color_v,
+    std::string * reject_reason = nullptr)
   {
     const double image_width = info.width > 0 ? static_cast<double>(info.width) : static_cast<double>(depth.width);
     const double image_height = info.height > 0 ? static_cast<double>(info.height) : static_cast<double>(depth.height);
@@ -3339,16 +4146,39 @@ private:
     }
 
     if (samples.empty()) {
+      if (reject_reason) {
+        *reject_reason = "center depth rejected: no valid samples";
+      }
       return std::nullopt;
     }
     std::sort(samples.begin(), samples.end());
-    return samples[samples.size() / 2];
+    const double depth_m = samples[samples.size() / 2];
+    const int total_count =
+      std::max(1, (row_end - row_begin + 1) * (col_end - col_begin + 1));
+    const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
+      static_cast<double>(samples.size());
+    double variance = 0.0;
+    for (const double sample : samples) {
+      const double diff = sample - mean;
+      variance += diff * diff;
+    }
+    variance /= static_cast<double>(samples.size());
+
+    DepthStats stats;
+    stats.depth_m = depth_m;
+    stats.fill_ratio = static_cast<double>(samples.size()) / static_cast<double>(total_count);
+    stats.std_m = std::sqrt(std::max(0.0, variance));
+    stats.sample_count = static_cast<int>(samples.size());
+    stats.total_count = total_count;
+    stats.source = "center";
+    return acceptDepthStats(stats, reject_reason);
   }
 
   std::optional<double> robustDepthInBbox(
     const sensor_msgs::msg::Image & depth,
     const CameraInfo & info,
-    const Bbox & bbox) const
+    const Bbox & bbox,
+    std::string * reject_reason = nullptr)
   {
     const double image_width =
       info.width > 0 ? static_cast<double>(info.width) : static_cast<double>(depth.width);
@@ -3377,6 +4207,9 @@ private:
       static_cast<int>(depth.height) - 1);
 
     if (row_end < row_begin || col_end < col_begin) {
+      if (reject_reason) {
+        *reject_reason = "bbox depth rejected: empty ROI";
+      }
       return std::nullopt;
     }
 
@@ -3385,9 +4218,11 @@ private:
     const int step = std::max(1, std::min(roi_width, roi_height) / 24);
 
     std::vector<double> samples;
+    int total_count = 0;
     samples.reserve(static_cast<size_t>((roi_width / step + 1) * (roi_height / step + 1)));
     for (int row = row_begin; row <= row_end; row += step) {
       for (int col = col_begin; col <= col_end; col += step) {
+        ++total_count;
         const auto meters = depthPixelMeters(depth, row, col);
         if (meters && *meters >= min_valid_depth_m_ && *meters <= max_valid_depth_m_) {
           samples.push_back(*meters);
@@ -3396,12 +4231,137 @@ private:
     }
 
     if (samples.empty()) {
+      if (reject_reason) {
+        *reject_reason = "bbox depth rejected: no valid samples";
+      }
       return std::nullopt;
     }
 
     std::sort(samples.begin(), samples.end());
     const size_t index = std::min(samples.size() - 1, samples.size() / 4);
-    return samples[index];
+    const double depth_m = samples[index];
+    const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
+      static_cast<double>(samples.size());
+    double variance = 0.0;
+    for (const double sample : samples) {
+      const double diff = sample - mean;
+      variance += diff * diff;
+    }
+    variance /= static_cast<double>(samples.size());
+
+    DepthStats stats;
+    stats.depth_m = depth_m;
+    stats.fill_ratio = static_cast<double>(samples.size()) /
+      static_cast<double>(std::max(1, total_count));
+    stats.std_m = std::sqrt(std::max(0.0, variance));
+    stats.sample_count = static_cast<int>(samples.size());
+    stats.total_count = std::max(1, total_count);
+    stats.source = "bbox";
+    return acceptDepthStats(stats, reject_reason);
+  }
+
+  std::optional<double> acceptDepthStats(
+    const DepthStats & stats,
+    std::string * reject_reason = nullptr)
+  {
+    auto make_status = [&stats](const std::string & prefix) {
+        std::ostringstream status;
+        status << prefix
+               << " source=" << stats.source
+               << " depth=" << stats.depth_m
+               << " samples=" << stats.sample_count << "/" << stats.total_count
+               << " fill=" << stats.fill_ratio
+               << " std=" << stats.std_m;
+        return status.str();
+      };
+
+    if (stats.sample_count < min_depth_samples_) {
+      const auto reason = make_status(
+        "mp_control depth rejected: sample_count below min_depth_samples=" +
+        std::to_string(min_depth_samples_));
+      setBlockReason(reject_reason, reason);
+      publishStatus(reason);
+      return std::nullopt;
+    }
+    if (stats.fill_ratio < depth_min_fill_ratio_) {
+      const auto reason = make_status(
+        "mp_control depth rejected: fill_ratio below depth_min_fill_ratio=" +
+        std::to_string(depth_min_fill_ratio_));
+      setBlockReason(reject_reason, reason);
+      publishStatus(reason);
+      return std::nullopt;
+    }
+    if (depth_std_max_m_ > 0.0 && stats.std_m > depth_std_max_m_) {
+      const auto reason = make_status(
+        "mp_control depth rejected: std above depth_std_max_m=" +
+        std::to_string(depth_std_max_m_));
+      setBlockReason(reject_reason, reason);
+      publishStatus(reason);
+      return std::nullopt;
+    }
+
+    std::string status;
+    std::optional<double> accepted_depth;
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      if (depth_jump_limit_m_ > 0.0 && depth_filter_last_accepted_m_) {
+        const double jump = std::abs(stats.depth_m - *depth_filter_last_accepted_m_);
+        if (jump > depth_jump_limit_m_) {
+          std::ostringstream reason;
+          reason << make_status("mp_control depth rejected: jump above depth_jump_limit_m")
+                 << " jump=" << jump
+                 << " limit=" << depth_jump_limit_m_
+                 << " last_accepted=" << *depth_filter_last_accepted_m_;
+          status = reason.str();
+          last_depth_filter_status_ = status;
+        }
+      }
+
+      if (status.empty()) {
+        const double stable_tolerance = std::max(0.01, 0.5 * std::max(0.001, depth_jump_limit_m_));
+        if (!depth_filter_pending_m_ ||
+            std::abs(stats.depth_m - *depth_filter_pending_m_) > stable_tolerance) {
+          depth_filter_pending_m_ = stats.depth_m;
+          depth_filter_stable_count_ = 1;
+        } else {
+          depth_filter_pending_m_ =
+            0.65 * (*depth_filter_pending_m_) + 0.35 * stats.depth_m;
+          depth_filter_stable_count_ =
+            std::min(stable_depth_frames_, depth_filter_stable_count_ + 1);
+        }
+
+        if (depth_filter_stable_count_ < stable_depth_frames_) {
+          std::ostringstream waiting;
+          waiting << make_status("mp_control depth waiting for stable frames")
+                  << " stable=" << depth_filter_stable_count_
+                  << "/" << stable_depth_frames_
+                  << " pending=" << *depth_filter_pending_m_;
+          status = waiting.str();
+        } else {
+          accepted_depth = *depth_filter_pending_m_;
+          depth_filter_last_accepted_m_ = *accepted_depth;
+          std::ostringstream accepted;
+          accepted << make_status("mp_control depth accepted")
+                   << " stable=" << depth_filter_stable_count_
+                   << "/" << stable_depth_frames_
+                   << " accepted=" << *accepted_depth;
+          status = accepted.str();
+        }
+        last_depth_filter_status_ = status;
+      }
+    }
+
+    setBlockReason(reject_reason, status);
+    publishStatus(status);
+    return accepted_depth;
+  }
+
+  void resetDepthFilterStateLocked()
+  {
+    depth_filter_last_accepted_m_.reset();
+    depth_filter_pending_m_.reset();
+    depth_filter_stable_count_ = 0;
+    last_depth_filter_status_.clear();
   }
 
   std::optional<double> nearLimitDepthInBbox(
@@ -3598,6 +4558,9 @@ private:
   void rememberDepthObjectPoint(const geometry_msgs::msg::PointStamped & object_in_target)
   {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (use_color_triangulation_after_min_depth_ && min_depth_reached_) {
+      return;
+    }
     latest_depth_object_in_target_ = object_in_target;
     latest_depth_object_stamp_ = now();
   }
@@ -3605,7 +4568,7 @@ private:
   double gripperPositionForGap(double gap_m) const
   {
     const double joint_position =
-      0.5 * std::max(0.0, gap_m) - gripper_finger_home_half_gap_m_;
+      0.05 * std::max(0.0, gap_m);
     return clampValue(joint_position, gripper_min_position_, gripper_max_position_);
   }
 
@@ -3790,6 +4753,8 @@ private:
 
   void startHandoffSequence(const std::string & grasp_status)
   {
+    const auto stamp = now();
+
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
       eef_refinement_requested_ = false;
@@ -3798,13 +4763,20 @@ private:
     publishBaseHold(true);
     publishStop();
     publishBaseStop();
+    stopMoveItServo();
     handoff_lift_controller_target_.reset();
     handoff_place_controller_target_.reset();
     handoff_stay_controller_target_.reset();
-    stage_ = GraspStage::HANDOFF_ROTATE;
+    handoff_joint1_target_rad_.reset();
+    handoff_joint1_centering_ = false;
+    handoff_joint1_centered_for_rotate_ = false;
+    stage_ = GraspStage::HANDOFF_LIFT;
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-    publishStatus(grasp_status + "; handoff joint1 turn started", true);
+
+    publishStatus(
+      grasp_status + "; starting handoff sequence: close -> wait -> joint1 rotate -> wait -> open",
+      true);
   }
 
   void updateHandoff()
@@ -3842,7 +4814,10 @@ private:
     return clamped;
   }
 
-  void publishHandoffJointTrajectory(const std::array<double, 4> & controller_target)
+  void publishHandoffJointTrajectory(
+    const std::array<double, 4> & controller_target,
+    bool preserve_current_non_joint1 = false,
+    double duration_override_s = -1.0)
   {
     const auto current = latestArmJointPositions();
     if (!current) {
@@ -3850,20 +4825,40 @@ private:
       return;
     }
 
-    const auto target = clampHandoffTarget(controller_target);
-    const auto raw_target = jointNudgeRawTargetFromControllerTarget(*current, target);
+    auto target = clampHandoffTarget(controller_target);
+    if (preserve_current_non_joint1) {
+      target[1] = (*current)[1];
+      target[2] = (*current)[2];
+      target[3] = (*current)[3];
+    }
 
     trajectory_msgs::msg::JointTrajectory msg;
     const auto stamp = now();
     msg.header.stamp = stamp;
     msg.joint_names.assign(arm_joint_names_.begin(), arm_joint_names_.end());
-    appendJointTrajectoryPoint(msg, raw_target, handoff_joint_move_duration_s_);
-    joint_trajectory_pub_->publish(msg);
+    // appendJointTrajectoryPoint(msg, target, handoff_joint_move_duration_s_);
+    const double duration_s = duration_override_s > 0.0 ?
+      duration_override_s :
+      handoff_joint_move_duration_s_;
+
+    appendJointTrajectoryPoint(msg, target, duration_s);
+    handoff_joint_trajectory_pub_->publish(msg);
     handoff_last_publish_stamp_ = stamp;
+
+    std::ostringstream status;
+    status << "handoff joint trajectory published: controller_target="
+           << formatJointArray(target)
+           << " direct_topic=" << handoff_joint_trajectory_topic_
+           << " duration=" << duration_s
+           << " preserve_current_non_joint1="
+           << (preserve_current_non_joint1 ? "true" : "false");
+    publishStatus(status.str());
   }
 
   void maybeRepublishHandoffJointTrajectory(
-    const std::optional<std::array<double, 4>> & controller_target)
+    const std::optional<std::array<double, 4>> & controller_target,
+    bool preserve_current_non_joint1 = false,
+    double duration_override_s = -1.0)
   {
     if (!controller_target || handoff_republish_period_s_ <= 0.0) {
       return;
@@ -3875,39 +4870,134 @@ private:
     {
       return;
     }
-    publishHandoffJointTrajectory(*controller_target);
+    publishHandoffJointTrajectory(*controller_target, preserve_current_non_joint1, duration_override_s);
   }
+
+  double chooseHandoffJoint1Target(double current_joint1) const
+  {
+    const double min_joint1 = joint_pregrasp_min_positions_[0];
+    const double max_joint1 = joint_pregrasp_max_positions_[0];
+    const double rotate_base =
+      handoff_center_joint1_before_rotate_ ? handoff_joint1_center_target_rad_ : current_joint1;
+    return clampValue(rotate_base + handoff_rotate_angle_rad_, min_joint1, max_joint1);
+  }
+
+  // void updateHandoffLift()
+  // {
+  //   const auto stamp = now();
+
+  //   if (handoff_stage_start_stamp_.nanoseconds() == 0) {
+  //     handoff_stage_start_stamp_ = stamp;
+  //     handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+
+  //     publishStop();
+  //     publishBaseStop();
+
+  //     publishStatus(
+  //       "handoff grasp settle: gripper closed; waiting before joint1 turn",
+  //       true);
+  //     return;
+  //   }
+
+  //   publishStop();
+  //   publishBaseStop();
+
+  //   const double elapsed_s = (stamp - handoff_stage_start_stamp_).seconds();
+  //   if (elapsed_s < handoff_grasp_settle_s_) {
+  //     publishStatus(
+  //       "handoff grasp settle: waiting before joint1 turn elapsed=" +
+  //       std::to_string(elapsed_s) +
+  //       "/" + std::to_string(handoff_grasp_settle_s_));
+  //     return;
+  //   }
+
+  //   stage_ = GraspStage::HANDOFF_ROTATE;
+  //   handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  //   handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+
+  //   publishStatus(
+  //     "handoff rotate: grasp settle complete; starting joint1 turn",
+  //     true);
+  // }
 
   void updateHandoffLift()
   {
     const auto stamp = now();
+
     if (handoff_stage_start_stamp_.nanoseconds() == 0) {
-      const auto current = latestArmJointPositions();
-      if (!current) {
-        publishStatus("handoff lift waiting for joint states");
-        return;
-      }
-      std::array<double, 4> target = *current;
-      target[1] += handoff_lift_joint2_delta_rad_;
-      handoff_lift_controller_target_ = clampHandoffTarget(target);
-      publishHandoffJointTrajectory(*handoff_lift_controller_target_);
       handoff_stage_start_stamp_ = stamp;
+      handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+
+      publishStop();
+      publishBaseStop();
+
       publishStatus(
-        "handoff lift: object grasped, lifting before 180deg turn; target=" +
-        formatJointArray(*handoff_lift_controller_target_), true);
+        "handoff grasp settle: gripper closed; waiting before joint2 lift",
+        true);
       return;
     }
 
     publishStop();
     publishBaseStop();
-    maybeRepublishHandoffJointTrajectory(handoff_lift_controller_target_);
-    if ((stamp - handoff_stage_start_stamp_).seconds() >=
-        handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
-      stage_ = GraspStage::HANDOFF_ROTATE;
-      handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-      handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-      publishStatus("handoff rotate: turning 180deg toward follower", true);
+
+    const double elapsed_s = (stamp - handoff_stage_start_stamp_).seconds();
+
+    if (!handoff_lift_controller_target_) {
+      if (elapsed_s < handoff_grasp_settle_s_) {
+        publishStatus(
+          "handoff grasp settle: waiting before joint2 lift elapsed=" +
+          std::to_string(elapsed_s) +
+          "/" + std::to_string(handoff_grasp_settle_s_));
+        return;
+      }
+
+      const auto current = latestArmJointPositions();
+      if (!current) {
+        publishStatus("handoff joint2 lift waiting for joint states");
+        return;
+      }
+
+      std::array<double, 4> target = *current;
+      target[1] += handoff_lift_joint2_delta_rad_;
+      handoff_lift_controller_target_ = clampHandoffTarget(target);
+
+      publishHandoffJointTrajectory(
+        *handoff_lift_controller_target_,
+        false,
+        handoff_lift_duration_s_);
+
+      handoff_stage_start_stamp_ = stamp;
+      handoff_last_publish_stamp_ = stamp;
+
+      publishStatus(
+        "handoff joint2 lift: lifting object slightly before joint1 turn; target=" +
+        formatJointArray(*handoff_lift_controller_target_) +
+        " joint2_delta_rad=" + std::to_string(handoff_lift_joint2_delta_rad_),
+        true);
+      return;
     }
+
+    maybeRepublishHandoffJointTrajectory(
+      handoff_lift_controller_target_,
+      false,
+      handoff_lift_duration_s_);
+
+    const double lift_elapsed_s = (stamp - handoff_stage_start_stamp_).seconds();
+    if (lift_elapsed_s < handoff_lift_duration_s_ + handoff_joint_settle_s_) {
+      publishStatus(
+        "handoff joint2 lift: waiting for lift settle elapsed=" +
+        std::to_string(lift_elapsed_s) +
+        "/" + std::to_string(handoff_lift_duration_s_ + handoff_joint_settle_s_));
+      return;
+    }
+
+    stage_ = GraspStage::HANDOFF_ROTATE;
+    handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+
+    publishStatus(
+      "handoff rotate: joint2 lift complete; starting joint1 turn",
+      true);
   }
 
   void updateHandoffRotate()
@@ -3920,26 +5010,123 @@ private:
         return;
       }
       std::array<double, 4> target = *current;
-      target[0] += handoff_rotate_angle_rad_;
+      const double initial_joint1 = (*current)[0];
+      if (
+        handoff_center_joint1_before_rotate_ &&
+        !handoff_joint1_centered_for_rotate_ &&
+        std::abs(initial_joint1 - handoff_joint1_center_target_rad_) >
+        handoff_joint1_center_tolerance_rad_)
+      {
+        target[0] = handoff_joint1_center_target_rad_;
+        handoff_lift_controller_target_ = clampHandoffTarget(target);
+        handoff_joint1_centering_ = true;
+        publishHandoffJointTrajectory(*handoff_lift_controller_target_, true);
+        handoff_stage_start_stamp_ = stamp;
+        const double center_delta = (*handoff_lift_controller_target_)[0] - initial_joint1;
+        const double center_delta_deg = center_delta * 180.0 / M_PI;
+        publishStatus(
+          "handoff joint1 center: aligning joint1 before same-direction 180deg turn; target=" +
+          formatJointArray(*handoff_lift_controller_target_) +
+          " joint1_delta_deg=" + std::to_string(center_delta_deg),
+          true);
+        return;
+      }
+
+      handoff_joint1_centering_ = false;
+      handoff_joint1_centered_for_rotate_ = true;
+      target[0] = chooseHandoffJoint1Target(initial_joint1);
+      handoff_joint1_target_rad_ = target[0];
       handoff_lift_controller_target_ = clampHandoffTarget(target);
-      publishHandoffJointTrajectory(*handoff_lift_controller_target_);
+      publishHandoffJointTrajectory(*handoff_lift_controller_target_, true);
       handoff_stage_start_stamp_ = stamp;
+      const double planned_delta = (*handoff_lift_controller_target_)[0] - initial_joint1;
+      const double planned_delta_deg = planned_delta * 180.0 / M_PI;
       publishStatus(
         "handoff joint1 turn: rotating manipulator joint1 toward follower; target=" +
-        formatJointArray(*handoff_lift_controller_target_), true);
+        formatJointArray(*handoff_lift_controller_target_) +
+        " joint1_delta_deg=" + std::to_string(planned_delta_deg),
+        true);
       return;
     }
 
     publishStop();
     publishBaseStop();
-    maybeRepublishHandoffJointTrajectory(handoff_lift_controller_target_);
-    if ((stamp - handoff_stage_start_stamp_).seconds() >=
-        handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
-      stage_ = GraspStage::HANDOFF_PLACE;
+    maybeRepublishHandoffJointTrajectory(handoff_lift_controller_target_, true);
+    // if ((stamp - handoff_stage_start_stamp_).seconds() >=
+    //     handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
+    //   if (handoff_joint1_centering_) {
+    //     handoff_joint1_centering_ = false;
+    //     handoff_joint1_centered_for_rotate_ = true;
+    //     handoff_lift_controller_target_.reset();
+    //     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    //     handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    //     publishStatus("handoff joint1 center complete; starting same-direction 180deg joint1 turn", true);
+    //     return;
+    //   }
+    //   stage_ = GraspStage::HANDOFF_RELEASE;
+    //   handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    //   handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    //   sendGripperOpenForObject();
+    //   publishCargoEvent("placed", true);
+    //   publishStatus("handoff release: joint1 turn complete; opening gripper", true);
+    // }
+    const double rotate_elapsed_s = (stamp - handoff_stage_start_stamp_).seconds();
+    const double rotate_wait_s = handoff_joint_move_duration_s_ + handoff_joint_settle_s_;
+
+    if (rotate_elapsed_s < rotate_wait_s) {
+      publishStatus(
+        "handoff joint1 turn: waiting for timed settle elapsed=" +
+        std::to_string(rotate_elapsed_s) +
+        "/" + std::to_string(rotate_wait_s));
+      return;
+    }
+
+    const auto current = latestArmJointPositions();
+    if (!current) {
+      publishStatus("handoff joint1 turn: waiting for joint states before gripper open");
+      return;
+    }
+
+    double target_joint1 = (*current)[0];
+    if (handoff_lift_controller_target_) {
+      target_joint1 = (*handoff_lift_controller_target_)[0];
+    } else if (handoff_joint1_target_rad_) {
+      target_joint1 = *handoff_joint1_target_rad_;
+    }
+
+    const double joint1_error = normalizeAngle(target_joint1 - (*current)[0]);
+    const double joint1_error_abs = std::abs(joint1_error);
+
+    if (joint1_error_abs > handoff_joint1_center_tolerance_rad_) {
+      maybeRepublishHandoffJointTrajectory(handoff_lift_controller_target_, true);
+      publishStatus(
+        "handoff joint1 turn: waiting for joint1 target before gripper open"
+        " current=" + std::to_string((*current)[0]) +
+        " target=" + std::to_string(target_joint1) +
+        " error=" + std::to_string(joint1_error) +
+        " tolerance=" + std::to_string(handoff_joint1_center_tolerance_rad_));
+      return;
+    }
+
+    if (handoff_joint1_centering_) {
+      handoff_joint1_centering_ = false;
+      handoff_joint1_centered_for_rotate_ = true;
+      handoff_lift_controller_target_.reset();
       handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-      publishStatus("handoff place: holding current arm pose over follower side", true);
+      publishStatus(
+        "handoff joint1 center complete; starting same-direction joint1 turn",
+        true);
+      return;
     }
+
+    stage_ = GraspStage::HANDOFF_RELEASE;
+    handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+
+    sendGripperOpenForObject();
+    publishCargoEvent("placed", true);
+    publishStatus("handoff release: joint1 turn reached target; opening gripper", true);
   }
 
   void updateHandoffPlace()
@@ -3949,6 +5136,14 @@ private:
       std::array<double, 4> target{};
       if (handoff_lift_controller_target_) {
         target = *handoff_lift_controller_target_;
+      } else if (handoff_joint1_target_rad_) {
+        const auto current = latestArmJointPositions();
+        if (!current) {
+          publishStatus("handoff place waiting for joint states");
+          return;
+        }
+        target = *current;
+        target[0] = *handoff_joint1_target_rad_;
       } else {
         const auto current = latestArmJointPositions();
         if (!current) {
@@ -3959,7 +5154,9 @@ private:
       }
       target[1] += handoff_place_joint2_delta_rad_;
       handoff_place_controller_target_ = clampHandoffTarget(target);
-      publishHandoffJointTrajectory(*handoff_place_controller_target_);
+      publishHandoffJointTrajectory(
+        *handoff_place_controller_target_,
+        std::abs(handoff_place_joint2_delta_rad_) <= 1.0e-9);
       handoff_stage_start_stamp_ = stamp;
       publishStatus(
         "handoff place: settling before release; target=" +
@@ -3969,13 +5166,14 @@ private:
 
     publishStop();
     publishBaseStop();
-    maybeRepublishHandoffJointTrajectory(handoff_place_controller_target_);
+    maybeRepublishHandoffJointTrajectory(
+      handoff_place_controller_target_,
+      std::abs(handoff_place_joint2_delta_rad_) <= 1.0e-9);
     if ((stamp - handoff_stage_start_stamp_).seconds() >=
         handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
-      stage_ = GraspStage::HANDOFF_RELEASE;
-      handoff_stage_start_stamp_ = stamp;
-      sendGripperOpenForObject();
-      publishCargoEvent("placed", true);
+      stage_ = GraspStage::HANDOFF_STAY;
+      handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       publishStatus("handoff release: opening gripper on follower side", true);
     }
   }
@@ -3989,47 +5187,125 @@ private:
       return;
     }
 
-    stage_ = GraspStage::HANDOFF_STAY;
+    stage_ = GraspStage::HANDOFF_PLACE;
     handoff_stage_start_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     handoff_last_publish_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    handoff_place_controller_target_.reset();
     publishStatus("handoff release complete; returning manipulator to stay pose", true);
   }
 
   void updateHandoffStay()
   {
     const auto stamp = now();
+
     if (handoff_stage_start_stamp_.nanoseconds() == 0) {
       std::array<double, 4> target{};
       for (std::size_t i = 0; i < target.size(); ++i) {
         target[i] = handoff_stay_joint_positions_[i];
       }
+
       handoff_stay_controller_target_ = clampHandoffTarget(target);
+
+      // Initial command: give the arm enough time to return to stay pose.
       publishHandoffJointTrajectory(*handoff_stay_controller_target_);
+
       handoff_stage_start_stamp_ = stamp;
+      handoff_last_publish_stamp_ = stamp;
+
       publishStatus(
         "handoff stay: moving manipulator back to saved stay pose; target=" +
-        formatJointArray(*handoff_stay_controller_target_), true);
+        formatJointArray(*handoff_stay_controller_target_),
+        true);
       return;
     }
 
     publishStop();
     publishBaseStop();
-    maybeRepublishHandoffJointTrajectory(handoff_stay_controller_target_);
-    if ((stamp - handoff_stage_start_stamp_).seconds() <
-        handoff_joint_move_duration_s_ + handoff_joint_settle_s_) {
-      publishStatus("handoff stay: waiting for manipulator stay pose settle");
+
+    const double elapsed_s = (stamp - handoff_stage_start_stamp_).seconds();
+    const double nominal_wait_s =
+      handoff_joint_move_duration_s_ + handoff_joint_settle_s_;
+
+    double max_error = -1.0;
+    const bool reached = handoffTargetReached(
+      handoff_stay_controller_target_,
+      &max_error);
+
+    if (elapsed_s < nominal_wait_s) {
+      publishStatus(
+        "handoff stay: waiting for manipulator stay pose settle"
+        " elapsed=" + std::to_string(elapsed_s) +
+        "/" + std::to_string(nominal_wait_s) +
+        " max_joint_err=" + std::to_string(max_error) +
+        " tolerance=" + std::to_string(joint_pregrasp_tolerance_rad_));
+      return;
+    }
+
+    if (!reached) {
+      // Corrective command after the nominal trajectory time.
+      // Do not restart a 7-second trajectory forever; use a short correction.
+      constexpr double stay_retry_duration_s = 1.0;
+
+      maybeRepublishHandoffJointTrajectory(
+        handoff_stay_controller_target_,
+        false,
+        stay_retry_duration_s);
+
+      publishStatus(
+        "handoff stay: target not reached; retrying stay pose"
+        " max_joint_err=" + std::to_string(max_error) +
+        " tolerance=" + std::to_string(joint_pregrasp_tolerance_rad_) +
+        " retry_duration=" + std::to_string(stay_retry_duration_s) +
+        " target=" +
+        (handoff_stay_controller_target_ ?
+          formatJointArray(*handoff_stay_controller_target_) :
+          std::string("unavailable")));
+
       return;
     }
 
     done_ = true;
     active_ = false;
     eef_refinement_object_in_target_.reset();
+
     publishBaseHold(true);
     publishBaseStop();
     publishCargoEvent("loaded", true);
+
     publishStatus(
-      "cargo_loaded: placed on follower side by joint1 turn; arm in stay pose; base hold kept",
+      "cargo_loaded: placed on follower side by joint1 turn; arm reached stay pose; "
+      "max_joint_err=" + std::to_string(max_error) +
+      "; base hold kept",
       true);
+  }
+
+  bool handoffTargetReached(
+    const std::optional<std::array<double, 4>> & controller_target,
+    double * max_error_out = nullptr)
+  {
+    if (!controller_target) {
+      if (max_error_out) {
+        *max_error_out = -1.0;
+      }
+      return false;
+    }
+
+    const auto current = latestArmJointPositions();
+    if (!current) {
+      if (max_error_out) {
+        *max_error_out = -1.0;
+      }
+      return false;
+    }
+
+    const auto target = clampHandoffTarget(*controller_target);
+    const double max_error = maxJointError(*current, target);
+
+    if (max_error_out) {
+      *max_error_out = max_error;
+    }
+
+    return max_error <= joint_pregrasp_tolerance_rad_;
   }
 
   bool closeAndCompleteWhenVisualReady(
@@ -4123,17 +5399,11 @@ private:
 
   void sendGripperOpenForObject()
   {
-    const auto target = makeGripperTarget(true);
-    if (gripper_width_control_enabled_) {
-      RCLCPP_INFO(
-        get_logger(),
-        "gripper open target: object_width=%.3f m (%s), gap=%.3f m, position=%.4f m",
-        target.object_width_m,
-        target.measured ? "measured" : "fallback",
-        target.target_gap_m,
-        target.position);
-    }
-    sendGripper(target.position);
+    RCLCPP_INFO(
+      get_logger(),
+      "gripper open target: fully open, position=%.4f m",
+      gripper_max_position_);
+    sendGripper(gripper_max_position_);
   }
 
   void sendGripperGraspForObject()
@@ -4197,6 +5467,39 @@ private:
             response->message.c_str());
         }
       });
+    return true;
+  }
+
+  bool stopMoveItServo()
+  {
+    if (!servo_stop_client_) {
+      publishStatus("handoff: MoveIt Servo stop client is not initialized");
+      return false;
+    }
+
+    if (!servo_stop_client_->wait_for_service(std::chrono::milliseconds(200))) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "MoveIt Servo stop service unavailable: /servo_node/stop_servo");
+      publishStatus("handoff: /servo_node/stop_servo unavailable; continuing joint1 turn");
+      return false;
+    }
+
+    servo_stop_client_->async_send_request(
+      std::make_shared<Trigger::Request>(),
+      [this](rclcpp::Client<Trigger>::SharedFuture future) {
+        const auto response = future.get();
+        if (!response->success) {
+          RCLCPP_WARN(
+            get_logger(), "MoveIt Servo stop request returned false: %s",
+            response->message.c_str());
+        } else {
+          RCLCPP_INFO(get_logger(), "MoveIt Servo stopped before handoff");
+        }
+      });
+
+    servo_start_requested_ = false;
+    publishStatus("handoff: MoveIt Servo stop requested before joint1 turn", true);
     return true;
   }
 
@@ -4309,10 +5612,13 @@ private:
   std::string eef_camera_info_topic_;
 	  std::string eef_auto_init_enable_topic_;
 	  std::string base_hold_topic_;
+  std::string close_range_ready_topic_;
+  std::string stable_object_topic_;
 	  std::string twist_topic_;
 	  std::string base_cmd_vel_topic_;
 	  std::string joint_state_topic_;
 	  std::string joint_trajectory_topic_;
+  std::string handoff_joint_trajectory_topic_;
 	  std::string start_topic_;
   std::string cancel_topic_;
   std::string status_topic_;
@@ -4340,9 +5646,11 @@ private:
 	  bool allow_eef_camera_info_fallback_{true};
 	  bool use_depthless_triangulation_{false};
 	  bool use_color_triangulation_after_min_depth_{false};
+  bool require_close_range_ready_for_pregrasp_{true};
 	  bool use_joint_pregrasp_{true};
 	  double command_rate_hz_{20.0};
   double max_target_age_s_{0.6};
+  double close_range_ready_max_age_s_{0.6};
   double linear_gain_{0.9};
   double max_linear_speed_{0.025};
   double position_tolerance_m_{0.035};
@@ -4353,6 +5661,11 @@ private:
   double depth_unit_scale_{0.001};
   double min_valid_depth_m_{0.12};
   double max_valid_depth_m_{1.2};
+  double depth_std_max_m_{0.08};
+  double depth_min_fill_ratio_{0.25};
+  double depth_jump_limit_m_{0.10};
+  int stable_depth_frames_{3};
+  int min_depth_samples_{30};
   double grasp_offset_x_{0.0};
   double grasp_offset_y_{0.0};
   double grasp_offset_z_{0.0};
@@ -4392,6 +5705,9 @@ private:
 	  double joint_pregrasp_settle_s_{0.5};
 	  double joint_pregrasp_tolerance_rad_{0.04};
 	  double joint_pregrasp_republish_period_s_{1.0};
+    double joint_pregrasp_joint2_max_step_rad_{0.05};
+	  double joint_pregrasp_joint3_max_step_rad_{0.06};
+    double joint_pregrasp_joint4_max_step_rad_{0.04};
 	  std::vector<double> joint_pregrasp_min_positions_{-3.14, -1.79, -0.94, -1.79};
 	  std::vector<double> joint_pregrasp_max_positions_{3.14, 1.57, 1.38, 2.04};
 	  double eef_center_tolerance_px_{18.0};
@@ -4425,6 +5741,23 @@ private:
   double eef_forward_joint3_complete_delta_rad_{0.14};
   double eef_forward_joint3_complete_tolerance_rad_{0.015};
   double eef_forward_joint4_finish_tolerance_rad_{0.015};
+  bool eef_forward_use_bezier_ik_{true};
+  bool eef_forward_use_analytic_ik_{true};
+  double eef_forward_ik_link2_x_m_{0.024};
+  double eef_forward_ik_link2_z_m_{0.128};
+  double eef_forward_ik_link3_m_{0.124};
+  double eef_forward_ik_tool_m_{0.126};
+  double eef_forward_ik_pitch_weight_{0.35};
+  double eef_forward_ik_damping_{0.03};
+  int eef_forward_ik_iterations_{16};
+  double eef_forward_bezier_total_duration_s_{5.0};
+  double eef_forward_bezier_progress_step_{0.08};
+  double eef_forward_bezier_joint2_total_delta_rad_{0.10};
+  double eef_forward_bezier_joint3_total_delta_rad_{0.14};
+  double eef_forward_bezier_joint2_max_step_rad_{0.02};
+  double eef_forward_bezier_joint3_max_step_rad_{0.02};
+  double eef_forward_bezier_joint4_max_step_rad_{0.0};
+  bool eef_forward_bezier_preserve_roll_{true};
   double eef_forward_roll_joint2_weight_{0.0};
   double eef_forward_roll_joint3_weight_{1.0};
   double eef_forward_roll_joint4_weight_{1.0};
@@ -4443,13 +5776,18 @@ private:
   bool close_after_full_eef_forward_extension_{false};
   bool handoff_after_grasp_{false};
   double handoff_lift_joint2_delta_rad_{0.25};
+  double handoff_grasp_settle_s_{0.5};
   double handoff_place_joint2_delta_rad_{-0.20};
   double handoff_joint_move_duration_s_{1.0};
   double handoff_joint_settle_s_{0.4};
   double handoff_republish_period_s_{0.25};
   double handoff_rotate_angle_rad_{3.14159265358979323846};
+  bool handoff_center_joint1_before_rotate_{true};
+  double handoff_joint1_center_target_rad_{0.0};
+  double handoff_joint1_center_tolerance_rad_{0.03};
   double handoff_rotate_angular_speed_rad_s_{0.45};
   double handoff_release_settle_s_{0.5};
+  double handoff_lift_duration_s_{1.0};
   std::vector<double> handoff_stay_joint_positions_{0.104311, 0.027612, -0.001534, -1.638291};
   double triangulation_extend_x_m_{0.25};
   double triangulation_extend_y_m_{0.0};
@@ -4459,7 +5797,7 @@ private:
   double triangulation_extend_max_speed_{0.015};
   double triangulation_min_range_m_{0.06};
   double triangulation_max_range_m_{1.0};
-  double triangulation_max_ray_gap_m_{0.08};
+  double triangulation_max_ray_gap_m_{0.10};
   bool use_eef_front_camera_extrinsic_override_{false};
   double eef_front_camera_offset_x_m_{0.0};
   double eef_front_camera_offset_y_m_{0.0};
@@ -4494,11 +5832,14 @@ private:
 	  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
 	  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr eef_camera_info_sub_;
 	  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
-	  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_sub_;
 	  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr close_range_ready_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr stable_object_sub_;
 	  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_;
 	  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr base_cmd_vel_pub_;
 	  rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr joint_trajectory_pub_;
+  rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr handoff_joint_trajectory_pub_;
 	  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_event_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cargo_current_id_pub_;
@@ -4507,6 +5848,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr base_hold_pub_;
   rclcpp_action::Client<GripperCommand>::SharedPtr gripper_client_;
   rclcpp::Client<Trigger>::SharedPtr servo_start_client_;
+  rclcpp::Client<Trigger>::SharedPtr servo_stop_client_;
   rclcpp::TimerBase::SharedPtr timer_;
 
   tf2_ros::Buffer tf_buffer_;
@@ -4522,6 +5864,12 @@ private:
   rclcpp::Time latest_object_depth_stamp_;
   std::optional<geometry_msgs::msg::PointStamped> latest_depth_object_in_target_;
 	  rclcpp::Time latest_depth_object_stamp_;
+  std::optional<geometry_msgs::msg::PointStamped> latest_stable_object_point_;
+  rclcpp::Time latest_stable_object_stamp_;
+  std::optional<double> depth_filter_last_accepted_m_;
+  std::optional<double> depth_filter_pending_m_;
+  int depth_filter_stable_count_{0};
+  std::string last_depth_filter_status_;
   std::optional<geometry_msgs::msg::PointStamped> eef_refinement_object_in_target_;
   bool eef_refinement_use_bbox_center_{false};
 	  sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
@@ -4537,8 +5885,12 @@ private:
 	  bool object_pregrasp_horizontal_done_{false};
 	  bool joint_pregrasp_sent_{false};
 	  bool joint_pregrasp_done_{false};
+  bool close_range_ready_{false};
+  rclcpp::Time close_range_ready_stamp_;
+  bool close_range_pregrasp_latched_{false};
   bool eef_forward_advance_active_{false};
   bool safety_abort_latched_{false};
+  bool safety_abort_ignore_reported_{false};
   std::optional<double> front_bbox_area_at_eef_forward_start_;
   std::optional<double> eef_bbox_area_at_eef_forward_start_;
   std::optional<std::array<double, 4>> eef_forward_start_joint_positions_;
@@ -4546,6 +5898,7 @@ private:
   bool servo_start_requested_{false};
   std::optional<std::array<double, 4>> joint_pregrasp_target_;
   std::optional<std::array<double, 4>> joint_pregrasp_controller_target_;
+  std::optional<std::array<double, 4>> joint_pregrasp_controller_step_target_;
   std::optional<std::array<double, 3>> eef_rpy_reference_;
   std::optional<double> eef_stay_roll_reference_;
 	  GraspStage stage_{GraspStage::DEPTH_APPROACH};
@@ -4561,6 +5914,9 @@ private:
   std::optional<std::array<double, 4>> handoff_lift_controller_target_;
   std::optional<std::array<double, 4>> handoff_place_controller_target_;
   std::optional<std::array<double, 4>> handoff_stay_controller_target_;
+  std::optional<double> handoff_joint1_target_rad_;
+  bool handoff_joint1_centering_{false};
+  bool handoff_joint1_centered_for_rotate_{false};
   double eef_forward_start_x_m_{0.0};
 	};
 

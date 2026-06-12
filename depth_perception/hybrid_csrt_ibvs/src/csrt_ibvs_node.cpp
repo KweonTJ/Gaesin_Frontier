@@ -74,6 +74,16 @@ CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
     camera_info_topic_, sensor_qos,
     [this](const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { onCameraInfo(msg); });
 
+  if (use_triangulation_after_min_depth_) {
+    eef_bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
+      eef_tracked_bbox_topic_, init_bbox_qos,
+      [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onEefBbox(msg); });
+
+    eef_camera_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+      eef_camera_info_topic_, sensor_qos,
+      [this](const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { onEefCameraInfo(msg); });
+  }
+
   init_bbox_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
     init_bbox_topic_, init_bbox_qos,
     [this](const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg) { onInitBbox(msg); });
@@ -84,6 +94,13 @@ CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
 
   tracked_bbox_pub_ =
     create_publisher<std_msgs::msg::Float32MultiArray>(tracked_bbox_topic_, tracked_bbox_qos);
+  close_range_ready_pub_ =
+    create_publisher<std_msgs::msg::Bool>(
+    close_range_ready_topic_, rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
+  if (!stable_object_topic_.empty()) {
+    stable_object_pub_ =
+      create_publisher<geometry_msgs::msg::PointStamped>(stable_object_topic_, default_qos);
+  }
 
   if (enable_cmd_vel_) {
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>(cmd_vel_topic_, default_qos);
@@ -102,18 +119,23 @@ CsrtIbvsNode::CsrtIbvsNode(const rclcpp::NodeOptions & options)
   last_track_stamp_ = now();
   last_status_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
   last_detector_bbox_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+  latest_eef_bbox_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
 
   watchdog_timer_ = create_wall_timer(
     std::chrono::milliseconds(100), [this]() { watchdog(); });
 
   RCLCPP_INFO(
     get_logger(),
-    "hybrid_csrt_ibvs started: image=%s depth=%s camera_info=%s init_bbox=%s tracked_bbox=%s status=%s cmd_vel=%s",
+    "hybrid_csrt_ibvs started: image=%s depth=%s camera_info=%s init_bbox=%s tracked_bbox=%s status=%s cmd_vel=%s eef_bbox=%s eef_camera_info=%s triangulation=%s",
     image_topic_.c_str(), depth_topic_.c_str(), camera_info_topic_.c_str(),
     init_bbox_topic_.c_str(), tracked_bbox_topic_.c_str(), status_topic_.c_str(),
-    enable_cmd_vel_ ? cmd_vel_topic_.c_str() : "disabled");
+    enable_cmd_vel_ ? cmd_vel_topic_.c_str() : "disabled",
+    use_triangulation_after_min_depth_ ? eef_tracked_bbox_topic_.c_str() : "disabled",
+    use_triangulation_after_min_depth_ ? eef_camera_info_topic_.c_str() : "disabled",
+    use_triangulation_after_min_depth_ ? "enabled" : "disabled");
 
   publishStatus("ready; publish bbox [x, y, w, h] to " + init_bbox_topic_, true);
+  publishCloseRangeReady(false, true);
 }
 
 void CsrtIbvsNode::readParameters()
@@ -121,10 +143,16 @@ void CsrtIbvsNode::readParameters()
   image_topic_ = declare_parameter<std::string>("image_topic", "/camera/color/image_raw");
   depth_topic_ = declare_parameter<std::string>("depth_topic", "/camera/depth/image_raw");
   camera_info_topic_ = declare_parameter<std::string>("camera_info_topic", "/camera/color/camera_info");
+  eef_tracked_bbox_topic_ = declare_parameter<std::string>("eef_tracked_bbox_topic", "/target/eef_tracked_bbox");
+  eef_camera_info_topic_ = declare_parameter<std::string>("eef_camera_info_topic", "/eef_camera/camera_info");
   init_bbox_topic_ = declare_parameter<std::string>("init_bbox_topic", "/target/init_bbox");
   tracked_bbox_topic_ = declare_parameter<std::string>("tracked_bbox_topic", "/target/tracked_bbox");
   cmd_vel_topic_ = declare_parameter<std::string>("cmd_vel_topic", "/cmd_vel");
   base_hold_topic_ = declare_parameter<std::string>("base_hold_topic", "/target/base_hold");
+  close_range_ready_topic_ =
+    declare_parameter<std::string>("close_range_ready_topic", "/target/close_range_ready");
+  stable_object_topic_ =
+    declare_parameter<std::string>("stable_object_topic", "/target/object_in_base");
   arm_twist_topic_ = declare_parameter<std::string>("arm_twist_topic", "/servo_node/delta_twist_cmds");
   arm_command_frame_id_ = declare_parameter<std::string>("arm_command_frame_id", "camera_color_optical_frame");
   debug_image_topic_ = declare_parameter<std::string>("debug_image_topic", "/hybrid_csrt_ibvs/debug_image");
@@ -141,6 +169,7 @@ void CsrtIbvsNode::readParameters()
   accept_detector_bbox_while_tracking_ = declare_parameter<bool>("accept_detector_bbox_while_tracking", true);
   lock_tracked_bbox_size_ = declare_parameter<bool>("lock_tracked_bbox_size", true);
   detector_bbox_override_timeout_s_ = declare_parameter<double>("detector_bbox_override_timeout_s", 0.75);
+  min_tracked_bbox_size_ratio_ = declare_parameter<double>("min_tracked_bbox_size_ratio", 0.0);
   force_straight_approach_ = declare_parameter<bool>("force_straight_approach", false);
   enable_base_yaw_ = declare_parameter<bool>("enable_base_yaw", false);
   reinit_min_iou_ = declare_parameter<double>("reinit_min_iou", 0.02);
@@ -171,6 +200,69 @@ void CsrtIbvsNode::readParameters()
   max_angular_z_ = declare_parameter<double>("max_angular_z", 0.55);
   max_arm_linear_ = declare_parameter<double>("max_arm_linear", 0.025);
 
+  use_triangulation_after_min_depth_ =
+    declare_parameter<bool>("use_triangulation_after_min_depth", false);
+  use_eef_front_camera_extrinsic_override_ =
+    declare_parameter<bool>("use_eef_front_camera_extrinsic_override", false);
+  triangulation_start_depth_m_ =
+    declare_parameter<double>("triangulation_start_depth_m", 0.47);
+  triangulation_start_bbox_area_ratio_ =
+    declare_parameter<double>("triangulation_start_bbox_area_ratio", 0.0);
+  triangulation_start_bbox_height_ratio_ =
+    declare_parameter<double>("triangulation_start_bbox_height_ratio", 0.0);
+  close_ready_bbox_height_ratio_ =
+    declare_parameter<double>("close_ready_bbox_height_ratio", 0.95);
+  close_ready_bbox_area_ratio_ =
+    declare_parameter<double>("close_ready_bbox_area_ratio", 0.50);
+  triangulation_stop_x_m_ =
+    declare_parameter<double>("triangulation_stop_x_m", 0.30);
+  triangulation_max_speed_mps_ =
+    declare_parameter<double>("triangulation_max_speed_mps", 0.04);
+  triangulation_gain_ =
+    declare_parameter<double>("triangulation_gain", 0.4);
+  triangulation_fallback_speed_mps_ =
+    declare_parameter<double>("triangulation_fallback_speed_mps", 0.005);
+  triangulation_fallback_max_area_ratio_ =
+    declare_parameter<double>("triangulation_fallback_max_area_ratio", 0.30);
+  no_depth_visual_approach_speed_mps_ =
+    declare_parameter<double>("no_depth_visual_approach_speed_mps", 0.0);
+  no_depth_visual_approach_max_area_ratio_ =
+    declare_parameter<double>("no_depth_visual_approach_max_area_ratio", 0.10);
+  no_depth_visual_approach_max_height_ratio_ =
+    declare_parameter<double>("no_depth_visual_approach_max_height_ratio", 0.60);
+  triangulation_timeout_s_ =
+    declare_parameter<double>("triangulation_timeout_s", 2.0);
+  triangulation_min_range_m_ =
+    declare_parameter<double>("triangulation_min_range_m", 0.06);
+  triangulation_max_range_m_ =
+    declare_parameter<double>("triangulation_max_range_m", 1.0);
+  triangulation_max_ray_gap_m_ =
+    declare_parameter<double>("triangulation_max_ray_gap_m", 0.10);
+  eef_front_camera_offset_x_m_ =
+    declare_parameter<double>("eef_front_camera_offset_x_m", -0.05);
+  eef_front_camera_offset_y_m_ =
+    declare_parameter<double>("eef_front_camera_offset_y_m", 0.0);
+  eef_front_camera_offset_z_m_ =
+    declare_parameter<double>("eef_front_camera_offset_z_m", 0.15);
+  use_eef_front_camera_optical_offset_ =
+    declare_parameter<bool>("use_eef_front_camera_optical_offset", false);
+  eef_front_camera_optical_offset_x_m_ =
+    declare_parameter<double>("eef_front_camera_optical_offset_x_m", 0.0);
+  eef_front_camera_optical_offset_y_m_ =
+    declare_parameter<double>("eef_front_camera_optical_offset_y_m", -0.15);
+  eef_front_camera_optical_offset_z_m_ =
+    declare_parameter<double>("eef_front_camera_optical_offset_z_m", -0.05);
+  triangulation_flip_front_x_ =
+    declare_parameter<bool>("triangulation_flip_front_x", false);
+  triangulation_flip_front_y_ =
+    declare_parameter<bool>("triangulation_flip_front_y", false);
+  triangulation_flip_eef_x_ =
+    declare_parameter<bool>("triangulation_flip_eef_x", false);
+  triangulation_flip_eef_y_ =
+    declare_parameter<bool>("triangulation_flip_eef_y", false);
+  triangulation_flip_eef_z_ =
+    declare_parameter<bool>("triangulation_flip_eef_z", false);
+
   depth_roi_radius_px_ = declare_parameter<int>("depth_roi_radius_px", 6);
   depth_bbox_inner_scale_ = declare_parameter<double>("depth_bbox_inner_scale", 0.7);
   depth_sample_percentile_ = declare_parameter<double>("depth_sample_percentile", 25.0);
@@ -180,6 +272,11 @@ void CsrtIbvsNode::readParameters()
   max_valid_depth_m_ = declare_parameter<double>("max_valid_depth_m", 3.0);
   emergency_stop_depth_m_ = declare_parameter<double>("emergency_stop_depth_m", 0.18);
   max_depth_stamp_age_s_ = declare_parameter<double>("max_depth_stamp_age_s", 0.35);
+  min_depth_samples_ = declare_parameter<int>("min_depth_samples", 30);
+  stable_depth_frames_ = declare_parameter<int>("stable_depth_frames", 3);
+  depth_std_max_m_ = declare_parameter<double>("depth_std_max_m", 0.08);
+  depth_min_fill_ratio_ = declare_parameter<double>("depth_min_fill_ratio", 0.25);
+  depth_jump_limit_m_ = declare_parameter<double>("depth_jump_limit_m", 0.10);
 
   loss_frame_limit_ = std::max(1, loss_frame_limit_);
   min_bbox_size_px_ = std::max(2, min_bbox_size_px_);
@@ -187,14 +284,46 @@ void CsrtIbvsNode::readParameters()
   max_linear_x_ = std::max(0.0, max_linear_x_);
   max_angular_z_ = std::max(0.0, max_angular_z_);
   max_arm_linear_ = std::max(0.0, max_arm_linear_);
+  triangulation_start_depth_m_ = std::max(0.0, triangulation_start_depth_m_);
+  triangulation_start_bbox_area_ratio_ =
+    clampValue(triangulation_start_bbox_area_ratio_, 0.0, 1.0);
+  triangulation_start_bbox_height_ratio_ =
+    clampValue(triangulation_start_bbox_height_ratio_, 0.0, 1.0);
+  close_ready_bbox_height_ratio_ =
+    clampValue(close_ready_bbox_height_ratio_, 0.0, 1.0);
+  close_ready_bbox_area_ratio_ =
+    clampValue(close_ready_bbox_area_ratio_, 0.0, 1.0);
+  triangulation_stop_x_m_ = std::max(0.01, triangulation_stop_x_m_);
+  triangulation_max_speed_mps_ = std::max(0.0, triangulation_max_speed_mps_);
+  triangulation_gain_ = std::max(0.0, triangulation_gain_);
+  triangulation_fallback_speed_mps_ =
+    clampValue(triangulation_fallback_speed_mps_, 0.0, triangulation_max_speed_mps_);
+  triangulation_fallback_max_area_ratio_ =
+    clampValue(triangulation_fallback_max_area_ratio_, 0.0, 1.0);
+  no_depth_visual_approach_speed_mps_ =
+    clampValue(no_depth_visual_approach_speed_mps_, 0.0, max_linear_x_);
+  no_depth_visual_approach_max_area_ratio_ =
+    clampValue(no_depth_visual_approach_max_area_ratio_, 0.0, 1.0);
+  no_depth_visual_approach_max_height_ratio_ =
+    clampValue(no_depth_visual_approach_max_height_ratio_, 0.0, 1.0);
+  triangulation_timeout_s_ = std::max(0.1, triangulation_timeout_s_);
+  triangulation_min_range_m_ = std::max(0.0, triangulation_min_range_m_);
+  triangulation_max_range_m_ = std::max(triangulation_min_range_m_ + 0.01, triangulation_max_range_m_);
+  triangulation_max_ray_gap_m_ = std::max(0.001, triangulation_max_ray_gap_m_);
   straight_approach_depth_m_ = std::max(0.0, straight_approach_depth_m_);
   min_forward_approach_x_ = std::max(0.0, min_forward_approach_x_);
   reinit_min_iou_ = clampValue(reinit_min_iou_, 0.0, 1.0);
   reinit_max_center_jump_ratio_ = std::max(0.01, reinit_max_center_jump_ratio_);
   detector_bbox_override_timeout_s_ = std::max(0.0, detector_bbox_override_timeout_s_);
+  min_tracked_bbox_size_ratio_ = clampValue(min_tracked_bbox_size_ratio_, 0.0, 1.0);
   depth_bbox_inner_scale_ = clampValue(depth_bbox_inner_scale_, 0.1, 1.0);
   depth_sample_percentile_ = clampValue(depth_sample_percentile_, 0.0, 100.0);
   depth_min_valid_pixels_ = std::max(1, depth_min_valid_pixels_);
+  min_depth_samples_ = std::max(1, min_depth_samples_);
+  stable_depth_frames_ = std::max(1, stable_depth_frames_);
+  depth_std_max_m_ = std::max(0.0, depth_std_max_m_);
+  depth_min_fill_ratio_ = clampValue(depth_min_fill_ratio_, 0.0, 1.0);
+  depth_jump_limit_m_ = std::max(0.0, depth_jump_limit_m_);
 }
 
 void CsrtIbvsNode::onInitBbox(const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg)
@@ -248,6 +377,12 @@ void CsrtIbvsNode::onInitBbox(const std_msgs::msg::Float32MultiArray::ConstShare
       pending_init_bbox_ = new_bbox;
       detector_reference_bbox_ = new_bbox;
       last_detector_bbox_stamp_ = receive_time;
+      min_depth_reached_ = false;
+      last_accepted_depth_m_.reset();
+      pending_depth_m_.reset();
+      stable_depth_count_ = 0;
+      last_depth_filter_status_.clear();
+      publishCloseRangeReady(false);
       status_text =
         state_ == TrackerState::TRACKING ?
         "bbox correction received; tracker will refresh on the next image" :
@@ -265,11 +400,48 @@ void CsrtIbvsNode::onCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedP
   fy_ = msg->k[4];
   camera_cx_ = msg->k[2];
   camera_cy_ = msg->k[5];
+  camera_width_ = static_cast<int>(msg->width);
+  camera_height_ = static_cast<int>(msg->height);
+  camera_frame_id_ = msg->header.frame_id;
   have_camera_info_ = fx_ > 1.0 && fy_ > 1.0;
+}
+
+void CsrtIbvsNode::onEefBbox(const std_msgs::msg::Float32MultiArray::ConstSharedPtr msg)
+{
+  if (msg->data.size() < 4) {
+    return;
+  }
+
+  const auto x = static_cast<int>(std::lround(msg->data[0]));
+  const auto y = static_cast<int>(std::lround(msg->data[1]));
+  const auto w = static_cast<int>(std::lround(msg->data[2]));
+  const auto h = static_cast<int>(std::lround(msg->data[3]));
+  if (w < min_bbox_size_px_ || h < min_bbox_size_px_) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(eef_mutex_);
+  latest_eef_bbox_ = cv::Rect(x, y, w, h);
+  latest_eef_bbox_stamp_ = now();
+}
+
+void CsrtIbvsNode::onEefCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg)
+{
+  std::lock_guard<std::mutex> lock(eef_mutex_);
+  eef_fx_ = msg->k[0];
+  eef_fy_ = msg->k[4];
+  eef_cx_ = msg->k[2];
+  eef_cy_ = msg->k[5];
+  have_eef_camera_info_ = eef_fx_ > 1.0 && eef_fy_ > 1.0;
 }
 
 void CsrtIbvsNode::onDepth(const sensor_msgs::msg::Image::ConstSharedPtr msg)
 {
+  if (use_triangulation_after_min_depth_ && min_depth_reached_) {
+    last_depth_filter_status_ = "depth ignored after 0.47m handoff";
+    return;
+  }
+
   try {
     const auto cv_ptr = cv_bridge::toCvShare(msg);
     DepthSample sample;
@@ -368,6 +540,8 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
     if (lost_count_ >= loss_frame_limit_) {
       resetTracker();
       state_ = TrackerState::LOST;
+      min_depth_reached_ = false;
+      publishCloseRangeReady(false);
       if (stop_when_lost_) {
         publishStop(true);
       }
@@ -415,21 +589,26 @@ void CsrtIbvsNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
   }
 
   std::ostringstream status;
-  status << "tracking bbox=[" << control_box.x << "," << control_box.y << ","
-         << control_box.width << "," << control_box.height << "]"
-         << " ex=" << ibvs.x_error_norm
-         << " ez=";
-  if (ibvs.depth_m) {
-    status << (*ibvs.depth_m - desired_depth_m_);
-  } else {
-    status << (use_area_fallback_ ? "area" : "no_depth_in_bbox");
-  }
-  status << " vx=" << ibvs.base_cmd.linear.x
-         << " wz=" << ibvs.base_cmd.angular.z
-         << " base_hold=" << (base_hold ? "true" : "false")
-         << " yaw_enabled=" << (enable_base_yaw_ ? "true" : "false");
-  publishStatus(status.str());
-}
+	  status << "tracking bbox=[" << control_box.x << "," << control_box.y << ","
+	         << control_box.width << "," << control_box.height << "]"
+	         << " ex=" << ibvs.x_error_norm
+	         << " ez=";
+	  if (ibvs.depth_m) {
+	    status << (*ibvs.depth_m - desired_depth_m_);
+	  } else if (ibvs.triangulated_object_x_m) {
+	    status << "triangulation_x=" << *ibvs.triangulated_object_x_m;
+	  } else {
+	    status << "no_depth_in_bbox";
+	  }
+	  status << " vx=" << ibvs.base_cmd.linear.x
+	         << " wz=" << ibvs.base_cmd.angular.z
+	         << " base_hold=" << (base_hold ? "true" : "false")
+	         << " yaw_enabled=" << (enable_base_yaw_ ? "true" : "false");
+	  if (!ibvs.range_status.empty()) {
+	    status << " range_status=\"" << ibvs.range_status << "\"";
+	  }
+	  publishStatus(status.str());
+	}
 
 std::optional<cv::Mat> CsrtIbvsNode::imageMsgToBgr(
   const sensor_msgs::msg::Image::ConstSharedPtr & msg)
@@ -568,6 +747,12 @@ bool CsrtIbvsNode::initializeTracker(const cv::Mat & frame, const cv::Rect & bbo
   } catch (const cv::Exception & ex) {
     resetTracker();
     state_ = TrackerState::LOST;
+    min_depth_reached_ = false;
+    last_accepted_depth_m_.reset();
+    pending_depth_m_.reset();
+    stable_depth_count_ = 0;
+    last_depth_filter_status_.clear();
+    publishCloseRangeReady(false);
     publishStop(true);
     RCLCPP_ERROR(get_logger(), "%s initialization failed: %s", trackerBackendName(), ex.what());
     publishStatus(std::string(trackerBackendName()) + " initialization failed", true);
@@ -685,10 +870,6 @@ cv::Rect CsrtIbvsNode::stabilizeTrackedBox(
   const cv::Size & image_size,
   const rclcpp::Time & current_time) const
 {
-  if (!lock_tracked_bbox_size_) {
-    return tracker_bbox;
-  }
-
   std::optional<cv::Rect> detector_reference;
   rclcpp::Time detector_stamp(0, 0, get_clock()->get_clock_type());
   {
@@ -712,8 +893,25 @@ cv::Rect CsrtIbvsNode::stabilizeTrackedBox(
     }
   }
 
-  const int width = clampValue(detector_reference->width, min_bbox_size_px_, image_size.width);
-  const int height = clampValue(detector_reference->height, min_bbox_size_px_, image_size.height);
+  int width = tracker_bbox.width;
+  int height = tracker_bbox.height;
+
+  if (lock_tracked_bbox_size_) {
+    width = detector_reference->width;
+    height = detector_reference->height;
+  } else if (min_tracked_bbox_size_ratio_ > 0.0) {
+    const int min_width = static_cast<int>(std::lround(
+      static_cast<double>(detector_reference->width) * min_tracked_bbox_size_ratio_));
+    const int min_height = static_cast<int>(std::lround(
+      static_cast<double>(detector_reference->height) * min_tracked_bbox_size_ratio_));
+    width = std::max(width, min_width);
+    height = std::max(height, min_height);
+  } else {
+    return tracker_bbox;
+  }
+
+  width = clampValue(width, min_bbox_size_px_, image_size.width);
+  height = clampValue(height, min_bbox_size_px_, image_size.height);
   const double center_x =
     static_cast<double>(tracker_bbox.x) + 0.5 * static_cast<double>(tracker_bbox.width);
   const double center_y =
@@ -729,6 +927,205 @@ cv::Rect CsrtIbvsNode::stabilizeTrackedBox(
   return clipped.value_or(tracker_bbox);
 }
 
+bool CsrtIbvsNode::isEefBboxFresh()
+{
+  std::lock_guard<std::mutex> lock(eef_mutex_);
+  if (!latest_eef_bbox_ || latest_eef_bbox_stamp_.nanoseconds() == 0) {
+    return false;
+  }
+  return (get_clock()->now() - latest_eef_bbox_stamp_).seconds() <= triangulation_timeout_s_;
+}
+
+std::optional<double> CsrtIbvsNode::estimateTriangulatedObjectX(
+  const cv::Rect & front_bbox,
+  const cv::Size & front_image_size,
+  std::string * reason)
+{
+  static_cast<void>(front_image_size);
+  const auto set_reason = [reason](const std::string & text) {
+    if (reason) {
+      *reason = text;
+    }
+  };
+
+  if (!use_eef_front_camera_extrinsic_override_) {
+    set_reason("EEF-front extrinsic override disabled");
+    return std::nullopt;
+  }
+
+  bool have_front_info = false;
+  double front_fx = 0.0;
+  double front_fy = 0.0;
+  double front_cx = 0.0;
+  double front_cy = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(camera_info_mutex_);
+    have_front_info = have_camera_info_;
+    front_fx = fx_;
+    front_fy = fy_;
+    front_cx = camera_cx_;
+    front_cy = camera_cy_;
+  }
+  if (!have_front_info || front_fx <= 1.0 || front_fy <= 1.0) {
+    set_reason("missing front camera info");
+    return std::nullopt;
+  }
+
+  cv::Rect eef_bbox;
+  double eef_fx = 0.0;
+  double eef_fy = 0.0;
+  double eef_cx = 0.0;
+  double eef_cy = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(eef_mutex_);
+    if (!latest_eef_bbox_) {
+      set_reason("missing eef bbox");
+      return std::nullopt;
+    }
+    if (latest_eef_bbox_stamp_.nanoseconds() == 0 ||
+        (get_clock()->now() - latest_eef_bbox_stamp_).seconds() > triangulation_timeout_s_)
+    {
+      set_reason("stale eef bbox");
+      return std::nullopt;
+    }
+    if (!have_eef_camera_info_ || eef_fx_ <= 1.0 || eef_fy_ <= 1.0) {
+      set_reason("missing eef camera info");
+      return std::nullopt;
+    }
+    eef_bbox = *latest_eef_bbox_;
+    eef_fx = eef_fx_;
+    eef_fy = eef_fy_;
+    eef_cx = eef_cx_;
+    eef_cy = eef_cy_;
+  }
+
+  const auto normalize = [](const cv::Point3d & ray) -> std::optional<cv::Point3d> {
+    const double length = std::sqrt(ray.dot(ray));
+    if (!std::isfinite(length) || length < 1e-9) {
+      return std::nullopt;
+    }
+    return cv::Point3d(ray.x / length, ray.y / length, ray.z / length);
+  };
+
+  const double front_u = static_cast<double>(front_bbox.x) + 0.5 * static_cast<double>(front_bbox.width);
+  const double front_v = static_cast<double>(front_bbox.y) + 0.5 * static_cast<double>(front_bbox.height);
+  const double eef_u = static_cast<double>(eef_bbox.x) + 0.5 * static_cast<double>(eef_bbox.width);
+  const double eef_v = static_cast<double>(eef_bbox.y) + 0.5 * static_cast<double>(eef_bbox.height);
+
+  double front_ray_x = (front_u - front_cx) / front_fx;
+  double front_ray_y = (front_v - front_cy) / front_fy;
+  double front_ray_z = 1.0;
+  if (triangulation_flip_front_x_) {
+    front_ray_x = -front_ray_x;
+  }
+  if (triangulation_flip_front_y_) {
+    front_ray_y = -front_ray_y;
+  }
+
+  double eef_ray_x = (eef_u - eef_cx) / eef_fx;
+  double eef_ray_y = (eef_v - eef_cy) / eef_fy;
+  double eef_ray_z = 1.0;
+  if (triangulation_flip_eef_x_) {
+    eef_ray_x = -eef_ray_x;
+  }
+  if (triangulation_flip_eef_y_) {
+    eef_ray_y = -eef_ray_y;
+  }
+  if (triangulation_flip_eef_z_) {
+    eef_ray_z = -eef_ray_z;
+  }
+
+  auto front_direction = normalize(cv::Point3d(front_ray_x, front_ray_y, front_ray_z));
+  auto eef_direction = normalize(cv::Point3d(eef_ray_x, eef_ray_y, eef_ray_z));
+  if (!front_direction || !eef_direction) {
+    set_reason("invalid triangulation ray");
+    return std::nullopt;
+  }
+
+  const cv::Point3d front_origin(0.0, 0.0, 0.0);
+  cv::Point3d eef_origin;
+  if (use_eef_front_camera_optical_offset_) {
+    eef_origin = cv::Point3d(
+      eef_front_camera_optical_offset_x_m_,
+      eef_front_camera_optical_offset_y_m_,
+      eef_front_camera_optical_offset_z_m_);
+  } else {
+    // Config offsets are measured in base_link axes: x forward, y left, z up.
+    // Camera optical axes are x right, y down, z forward.
+    eef_origin = cv::Point3d(
+      -eef_front_camera_offset_y_m_,
+      -eef_front_camera_offset_z_m_,
+      eef_front_camera_offset_x_m_);
+  }
+
+  const cv::Point3d w0 = front_origin - eef_origin;
+  const double a = front_direction->dot(*front_direction);
+  const double b = front_direction->dot(*eef_direction);
+  const double c = eef_direction->dot(*eef_direction);
+  const double d = front_direction->dot(w0);
+  const double e = eef_direction->dot(w0);
+  const double denom = a * c - b * b;
+  if (std::abs(denom) < 1e-6) {
+    set_reason("camera rays nearly parallel");
+    return std::nullopt;
+  }
+
+  const double front_range = (b * e - c * d) / denom;
+  const double eef_range = (a * e - b * d) / denom;
+  if (front_range < triangulation_min_range_m_ || front_range > triangulation_max_range_m_ ||
+      eef_range < triangulation_min_range_m_ || eef_range > triangulation_max_range_m_) {
+    std::ostringstream status;
+    status << "triangulation range invalid: front_range=" << front_range
+           << " eef_range=" << eef_range
+           << " front_uv=(" << front_u << ", " << front_v << ")"
+           << " eef_uv=(" << eef_u << ", " << eef_v << ")"
+           << " front_k=(" << front_fx << ", " << front_fy << ", "
+           << front_cx << ", " << front_cy << ")"
+           << " eef_k=(" << eef_fx << ", " << eef_fy << ", "
+           << eef_cx << ", " << eef_cy << ")"
+           << " front_ray=(" << front_direction->x << ", "
+           << front_direction->y << ", " << front_direction->z << ")"
+           << " eef_ray=(" << eef_direction->x << ", "
+           << eef_direction->y << ", " << eef_direction->z << ")"
+           << " eef_origin=(" << eef_origin.x << ", "
+           << eef_origin.y << ", " << eef_origin.z << ")"
+           << " denom=" << denom
+           << " optical_offset="
+           << (use_eef_front_camera_optical_offset_ ? "true" : "false");
+    set_reason(status.str());
+    return std::nullopt;
+  }
+
+  const cv::Point3d front_point = front_origin + (*front_direction * front_range);
+  const cv::Point3d eef_point = eef_origin + (*eef_direction * eef_range);
+  const cv::Point3d gap = front_point - eef_point;
+  const double ray_gap = std::sqrt(gap.dot(gap));
+  if (!std::isfinite(ray_gap) || ray_gap > triangulation_max_ray_gap_m_) {
+    std::ostringstream status;
+    status << "ray gap too large " << ray_gap;
+    set_reason(status.str());
+    return std::nullopt;
+  }
+
+  const cv::Point3d object = (front_point + eef_point) * 0.5;
+  const double object_x = object.z;
+  if (!std::isfinite(object_x) ||
+      object_x < triangulation_min_range_m_ ||
+      object_x > triangulation_max_range_m_) {
+    std::ostringstream status;
+    status << "triangulation object_x out of range " << object_x;
+    set_reason(status.str());
+    return std::nullopt;
+  }
+
+  if (reason) {
+    std::ostringstream status;
+    status << "object_x=" << object_x << " ray_gap=" << ray_gap;
+    *reason = status.str();
+  }
+  return object_x;
+}
+
 CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
   const cv::Rect & bbox, const cv::Size & image_size, const rclcpp::Time & stamp)
 {
@@ -736,12 +1133,43 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
   result.arm_cmd.header.stamp = stamp;
   result.arm_cmd.header.frame_id = arm_command_frame_id_;
 
+  double linear_x = 0.0;
+  double angular_z = 0.0;
+
   const double target_u = static_cast<double>(bbox.x) + 0.5 * static_cast<double>(bbox.width);
   const double target_v = static_cast<double>(bbox.y) + 0.5 * static_cast<double>(bbox.height);
   const double desired_u = desired_u_ratio_ * static_cast<double>(image_size.width);
   const double desired_v = desired_v_ratio_ * static_cast<double>(image_size.height);
   result.area_ratio = static_cast<double>(bbox.width * bbox.height) /
     static_cast<double>(std::max(1, image_size.width * image_size.height));
+
+  const double bbox_height_ratio =
+    static_cast<double>(bbox.height) / static_cast<double>(image_size.height);
+  const double bbox_area_ratio =
+    static_cast<double>(bbox.width * bbox.height) /
+    static_cast<double>(image_size.width * image_size.height);
+  const bool front_bbox_scale_close_ready =
+    (close_ready_bbox_height_ratio_ > 0.0 &&
+    bbox_height_ratio >= close_ready_bbox_height_ratio_) ||
+    (close_ready_bbox_area_ratio_ > 0.0 &&
+    bbox_area_ratio >= close_ready_bbox_area_ratio_);
+
+  if (use_triangulation_after_min_depth_ && min_depth_reached_) {
+    if (front_bbox_scale_close_ready) {
+      linear_x = 0.0;
+      angular_z = 0.0;
+      publishCloseRangeReady(true);
+
+      std::ostringstream status;
+      status << "close range ready by front bbox scale"
+            << " height_ratio=" << bbox_height_ratio
+            << " threshold=" << close_ready_bbox_height_ratio_
+            << " area_ratio=" << bbox_area_ratio
+            << " area_threshold=" << close_ready_bbox_area_ratio_;
+      result.range_status = status.str();
+      return result;
+    }
+  }
 
   bool have_info = false;
   double fx = 0.0;
@@ -761,37 +1189,185 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
     result.y_error_norm = (target_v - desired_v) / static_cast<double>(std::max(1, image_size.height));
   }
 
-  double angular_z = 0.0;
   if (std::abs(result.x_error_norm) > x_deadband_norm_) {
     // Match the TurtleBot3 manipulation base command convention: positive
     // image x error should rotate toward the target in the real robot frame.
     angular_z = yaw_gain_ * result.x_error_norm;
   }
 
-  double linear_x = 0.0;
   result.depth_m = estimateDepthMeters(bbox, image_size, stamp);
+  if (result.depth_m) {
+    publishStableObjectPoint(bbox, image_size, stamp, *result.depth_m);
+  }
   const bool straight_depth_approach =
     force_straight_approach_ &&
     (!result.depth_m || straight_approach_depth_m_ <= 0.0 || *result.depth_m <= straight_approach_depth_m_);
+  const bool visual_triangulation_start =
+    use_triangulation_after_min_depth_ &&
+    !result.depth_m &&
+    ((triangulation_start_bbox_area_ratio_ > 0.0 &&
+      bbox_area_ratio >= triangulation_start_bbox_area_ratio_) ||
+    (triangulation_start_bbox_height_ratio_ > 0.0 &&
+      bbox_height_ratio >= triangulation_start_bbox_height_ratio_));
 
-  if (result.depth_m) {
-    if (*result.depth_m < emergency_stop_depth_m_) {
-      result.depth_too_close = true;
-      linear_x = 0.0;
-      angular_z = 0.0;
+  if (result.depth_m && *result.depth_m < emergency_stop_depth_m_) {
+    result.depth_too_close = true;
+    linear_x = 0.0;
+    angular_z = 0.0;
+    publishCloseRangeReady(false);
+    std::ostringstream status;
+    status << "depth emergency stop: depth=" << *result.depth_m
+           << " emergency=" << emergency_stop_depth_m_;
+    result.range_status = status.str();
+  } else {
+    const bool reached_triangulation_start =
+      use_triangulation_after_min_depth_ &&
+      result.depth_m &&
+      *result.depth_m <= triangulation_start_depth_m_ + depth_deadband_m_;
+    if (reached_triangulation_start || visual_triangulation_start) {
+      min_depth_reached_ = true;
+      last_depth_filter_status_ = "depth handoff reached at 0.47m; depth disabled";
+    }
+  }
+
+  if (!result.depth_too_close &&
+      use_triangulation_after_min_depth_ &&
+      min_depth_reached_ &&
+      front_bbox_scale_close_ready)
+  {
+    linear_x = 0.0;
+    angular_z = 0.0;
+    publishCloseRangeReady(true);
+
+    std::ostringstream status;
+    status << "close range ready by front bbox scale"
+           << " height_ratio=" << bbox_height_ratio
+           << " threshold=" << close_ready_bbox_height_ratio_
+           << " area_ratio=" << bbox_area_ratio
+           << " area_threshold=" << close_ready_bbox_area_ratio_;
+    result.range_status = status.str();
+    return result;
+  }
+
+  bool no_depth_visual_approach_active = false;
+
+  if (!result.depth_too_close &&
+      use_triangulation_after_min_depth_ &&
+      min_depth_reached_)
+  {
+    result.using_triangulation = true;
+    std::string tri_reason;
+    auto triangulated_x = estimateTriangulatedObjectX(bbox, image_size, &tri_reason);
+    if (!triangulated_x) {
+      const double area_error = desired_area_ratio_ - result.area_ratio;
+      const bool allow_visual_handoff_fallback =
+        visual_triangulation_start &&
+        triangulation_fallback_max_area_ratio_ > 0.0 &&
+        result.area_ratio < triangulation_fallback_max_area_ratio_;
+      if (triangulation_fallback_speed_mps_ > 0.0 &&
+          (area_error > area_deadband_ratio_ || allow_visual_handoff_fallback)) {
+        linear_x = area_error > area_deadband_ratio_ ?
+          clampValue(area_gain_ * area_error, 0.0, triangulation_fallback_speed_mps_) :
+          triangulation_fallback_speed_mps_;
+        publishCloseRangeReady(false);
+        std::ostringstream status;
+        status << "triangulation fallback approach: " << tri_reason
+               << " area=" << result.area_ratio
+               << " target_area=" << desired_area_ratio_
+               << " visual_handoff=" << (allow_visual_handoff_fallback ? "true" : "false")
+               << " height_ratio=" << bbox_height_ratio
+               << " vx=" << linear_x;
+        result.range_status = status.str();
+      } else {
+        linear_x = 0.0;
+        angular_z = 0.0;
+        publishCloseRangeReady(false);
+        result.range_status = "triangulation waiting: " + tri_reason;
+      }
     } else {
-      const double depth_error = *result.depth_m - desired_depth_m_;
-      if (std::abs(depth_error) > depth_deadband_m_) {
-        linear_x = linear_gain_ * depth_error;
+      result.triangulated_object_x_m = triangulated_x;
+      publishStableObjectPoint(bbox, image_size, stamp, *triangulated_x);
+      const double error_x = *triangulated_x - triangulation_stop_x_m_;
+      if (error_x <= 0.0) {
+        linear_x = 0.0;
+        angular_z = 0.0;
+        publishCloseRangeReady(true);
+        std::ostringstream status;
+        status << "triangulation stop reached: object_x=" << *triangulated_x
+               << " target=" << triangulation_stop_x_m_;
+        result.range_status = status.str();
+      } else {
+        linear_x = clampValue(
+          triangulation_gain_ * error_x,
+          0.0,
+          triangulation_max_speed_mps_);
+        publishCloseRangeReady(false);
+        std::ostringstream status;
+        status << "triangulation approach: object_x=" << *triangulated_x
+               << " target=" << triangulation_stop_x_m_
+               << " vx=" << linear_x
+               << " " << tri_reason;
+        result.range_status = status.str();
       }
     }
+  } else if (!result.depth_too_close && result.depth_m) {
+    publishCloseRangeReady(false);
+    const double depth_error = *result.depth_m - desired_depth_m_;
+    if (std::abs(depth_error) > depth_deadband_m_) {
+      linear_x = linear_gain_ * depth_error;
+    }
+    std::ostringstream status;
+    status << "depth approach: depth=" << *result.depth_m
+           << " target=" << desired_depth_m_
+           << " vx=" << linear_x;
+    if (!last_depth_filter_status_.empty()) {
+      status << " " << last_depth_filter_status_;
+    }
+    result.range_status = status.str();
+  } else if (
+      !result.depth_too_close &&
+      use_triangulation_after_min_depth_ &&
+      !min_depth_reached_ &&
+      !result.depth_m &&
+      no_depth_visual_approach_speed_mps_ > 0.0 &&
+      (no_depth_visual_approach_max_area_ratio_ <= 0.0 ||
+      bbox_area_ratio < no_depth_visual_approach_max_area_ratio_) &&
+      (no_depth_visual_approach_max_height_ratio_ <= 0.0 ||
+      bbox_height_ratio < no_depth_visual_approach_max_height_ratio_))
+  {
+    publishCloseRangeReady(false);
+    linear_x = no_depth_visual_approach_speed_mps_;
+    no_depth_visual_approach_active = true;
+    std::ostringstream status;
+    status << "no-depth visual approach before triangulation handoff"
+           << " area=" << result.area_ratio
+           << " start_area=" << triangulation_start_bbox_area_ratio_
+           << " height_ratio=" << bbox_height_ratio
+           << " start_height=" << triangulation_start_bbox_height_ratio_
+           << " vx=" << linear_x;
+    if (!last_depth_filter_status_.empty()) {
+      status << " " << last_depth_filter_status_;
+    }
+    result.range_status = status.str();
   } else if (use_area_fallback_) {
+    publishCloseRangeReady(false);
     const double area_error = desired_area_ratio_ - result.area_ratio;
     if (std::abs(area_error) > area_deadband_ratio_) {
       linear_x = area_gain_ * area_error;
     }
+    std::ostringstream status;
+    status << "area fallback: area=" << result.area_ratio
+           << " target=" << desired_area_ratio_
+           << " vx=" << linear_x;
+    result.range_status = status.str();
   } else {
+    linear_x = 0.0;
     angular_z = 0.0;
+    publishCloseRangeReady(false);
+    result.range_status = "no valid depth; area fallback disabled";
+    if (!last_depth_filter_status_.empty()) {
+      result.range_status += ": " + last_depth_filter_status_;
+    }
   }
 
   if (straight_depth_approach) {
@@ -799,7 +1375,7 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
     if (linear_x > 0.0 && min_forward_approach_x_ > 0.0) {
       linear_x = std::max(linear_x, min_forward_approach_x_);
     }
-  } else if (linear_x > 0.0 && approach_yaw_gate_norm_ > 1e-6) {
+  } else if (linear_x > 0.0 && approach_yaw_gate_norm_ > 1e-6 && !no_depth_visual_approach_active) {
     const double gate = clampValue(1.0 - std::abs(result.x_error_norm) / approach_yaw_gate_norm_, 0.0, 1.0);
     linear_x *= gate;
   }
@@ -841,9 +1417,15 @@ CsrtIbvsNode::IbvsResult CsrtIbvsNode::computeIbvsCommand(
 }
 
 std::optional<double> CsrtIbvsNode::estimateDepthMeters(
-  const cv::Rect & bbox, const cv::Size & image_size, const rclcpp::Time & image_stamp) const
+  const cv::Rect & bbox, const cv::Size & image_size, const rclcpp::Time & image_stamp)
 {
   if (!use_depth_) {
+    last_depth_filter_status_ = "depth disabled by parameter";
+    return std::nullopt;
+  }
+
+  if (use_triangulation_after_min_depth_ && min_depth_reached_) {
+    last_depth_filter_status_ = "depth disabled after 0.47m handoff";
     return std::nullopt;
   }
 
@@ -854,12 +1436,17 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
   }
 
   if (!sample || sample->image.empty()) {
+    last_depth_filter_status_ = "depth missing";
     return std::nullopt;
   }
 
   if (max_depth_stamp_age_s_ > 0.0 && image_stamp.nanoseconds() != 0 && sample->stamp.nanoseconds() != 0) {
     const double age_s = std::abs((image_stamp - sample->stamp).seconds());
     if (age_s > max_depth_stamp_age_s_) {
+      std::ostringstream status;
+      status << "depth rejected: stale age=" << age_s
+             << "s > " << max_depth_stamp_age_s_ << "s";
+      last_depth_filter_status_ = status.str();
       return std::nullopt;
     }
   }
@@ -880,15 +1467,18 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
     static_cast<int>(std::ceil(roi_height)));
   const cv::Rect clipped_roi = roi & depth_bounds;
   if (clipped_roi.empty()) {
+    last_depth_filter_status_ = "depth rejected: empty bbox ROI";
     return std::nullopt;
   }
 
   std::vector<double> valid_depths;
   valid_depths.reserve(static_cast<size_t>(clipped_roi.width * clipped_roi.height));
   const int step = std::max(1, std::min(clipped_roi.width, clipped_roi.height) / 32);
+  int sampled_pixels = 0;
 
   for (int r = clipped_roi.y; r < clipped_roi.y + clipped_roi.height; r += step) {
     for (int c = clipped_roi.x; c < clipped_roi.x + clipped_roi.width; c += step) {
+      ++sampled_pixels;
       const auto meters = pixelToMeters(sample->image, sample->encoding, r, c);
       if (meters) {
         valid_depths.push_back(*meters);
@@ -896,7 +1486,44 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
     }
   }
 
-  if (static_cast<int>(valid_depths.size()) < depth_min_valid_pixels_) {
+  const int required_samples = std::max(depth_min_valid_pixels_, min_depth_samples_);
+  if (static_cast<int>(valid_depths.size()) < required_samples) {
+    std::ostringstream status;
+    status << "depth rejected: samples=" << valid_depths.size()
+           << " < " << required_samples;
+    last_depth_filter_status_ = status.str();
+    return std::nullopt;
+  }
+
+  const double fill_ratio = sampled_pixels > 0 ?
+    static_cast<double>(valid_depths.size()) / static_cast<double>(sampled_pixels) : 0.0;
+  if (fill_ratio < depth_min_fill_ratio_) {
+    std::ostringstream status;
+    status << "depth rejected: fill=" << fill_ratio
+           << " < " << depth_min_fill_ratio_;
+    last_depth_filter_status_ = status.str();
+    return std::nullopt;
+  }
+
+  double mean = 0.0;
+  for (const double depth : valid_depths) {
+    mean += depth;
+  }
+  mean /= static_cast<double>(valid_depths.size());
+
+  double variance = 0.0;
+  for (const double depth : valid_depths) {
+    const double diff = depth - mean;
+    variance += diff * diff;
+  }
+  variance /= static_cast<double>(valid_depths.size());
+  const double std_m = std::sqrt(variance);
+
+  if (std_m > depth_std_max_m_) {
+    std::ostringstream status;
+    status << "depth rejected: std=" << std_m
+           << "m > " << depth_std_max_m_ << "m";
+    last_depth_filter_status_ = status.str();
     return std::nullopt;
   }
 
@@ -905,7 +1532,48 @@ std::optional<double> CsrtIbvsNode::estimateDepthMeters(
   const size_t index = std::min(
     valid_depths.size() - 1,
     static_cast<size_t>(std::lround(ratio * static_cast<double>(valid_depths.size() - 1))));
-  return valid_depths[index];
+  const double candidate_depth_m = valid_depths[index];
+
+  if (last_accepted_depth_m_ && depth_jump_limit_m_ > 0.0) {
+    const double jump_m = std::abs(candidate_depth_m - *last_accepted_depth_m_);
+    if (jump_m > depth_jump_limit_m_) {
+      std::ostringstream status;
+      status << "depth rejected: jump=" << jump_m
+             << "m > " << depth_jump_limit_m_ << "m";
+      last_depth_filter_status_ = status.str();
+      return std::nullopt;
+    }
+  }
+
+  const double stable_tolerance_m = std::max(0.01, 0.5 * depth_jump_limit_m_);
+  if (!pending_depth_m_ || std::abs(candidate_depth_m - *pending_depth_m_) > stable_tolerance_m) {
+    pending_depth_m_ = candidate_depth_m;
+    stable_depth_count_ = 1;
+  } else {
+    pending_depth_m_ = candidate_depth_m;
+    stable_depth_count_ = std::min(stable_depth_frames_, stable_depth_count_ + 1);
+  }
+
+  if (stable_depth_count_ < stable_depth_frames_) {
+    std::ostringstream status;
+    status << "depth waiting: stable_frames=" << stable_depth_count_
+           << "/" << stable_depth_frames_
+           << " z=" << candidate_depth_m
+           << " std=" << std_m
+           << " fill=" << fill_ratio;
+    last_depth_filter_status_ = status.str();
+    return std::nullopt;
+  }
+
+  last_accepted_depth_m_ = candidate_depth_m;
+  std::ostringstream status;
+  status << "depth accepted: z=" << candidate_depth_m
+         << "m std=" << std_m
+         << " fill=" << fill_ratio
+         << " samples=" << valid_depths.size()
+         << " stable=" << stable_depth_count_ << "/" << stable_depth_frames_;
+  last_depth_filter_status_ = status.str();
+  return candidate_depth_m;
 }
 
 std::optional<double> CsrtIbvsNode::pixelToMeters(
@@ -977,13 +1645,18 @@ void CsrtIbvsNode::publishDebugImage(
           << " wz=" << ibvs.base_cmd.angular.z;
   cv::putText(debug, overlay.str(), cv::Point(12, 28), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(255, 255, 255), 2);
 
-  std::ostringstream depth_text;
-  depth_text << "depth=";
-  if (ibvs.depth_m) {
-    depth_text << std::fixed << std::setprecision(3) << *ibvs.depth_m << "m";
-  } else {
-    depth_text << (use_area_fallback_ ? "area fallback" : "missing in bbox");
-  }
+	  std::ostringstream depth_text;
+	  depth_text << "depth=";
+	  if (ibvs.depth_m) {
+	    depth_text << std::fixed << std::setprecision(3) << *ibvs.depth_m << "m";
+	  } else if (ibvs.triangulated_object_x_m) {
+	    depth_text << "triangulation x="
+	               << std::fixed << std::setprecision(3) << *ibvs.triangulated_object_x_m << "m";
+	  } else if (!ibvs.range_status.empty()) {
+	    depth_text << ibvs.range_status;
+	  } else {
+	    depth_text << "missing in bbox";
+	  }
   if (ibvs.depth_too_close) {
     depth_text << " STOP";
   }
@@ -1047,6 +1720,8 @@ void CsrtIbvsNode::watchdog()
   if (age_s > watchdog_timeout_s_) {
     resetTracker();
     state_ = TrackerState::LOST;
+    min_depth_reached_ = false;
+    publishCloseRangeReady(false);
     if (stop_when_lost_) {
       publishStop(true);
     }
@@ -1070,6 +1745,77 @@ void CsrtIbvsNode::publishStatus(const std::string & text, bool force)
   msg.data = stateToString() + ": " + text;
   status_pub_->publish(msg);
   last_status_stamp_ = stamp;
+}
+
+void CsrtIbvsNode::publishCloseRangeReady(bool ready, bool force)
+{
+  if (!close_range_ready_pub_) {
+    return;
+  }
+  if (!force && close_range_ready_sent_ == ready) {
+    return;
+  }
+
+  std_msgs::msg::Bool msg;
+  msg.data = ready;
+  close_range_ready_pub_->publish(msg);
+  close_range_ready_sent_ = ready;
+}
+
+void CsrtIbvsNode::publishStableObjectPoint(
+  const cv::Rect & bbox,
+  const cv::Size & image_size,
+  const rclcpp::Time & stamp,
+  double range_m)
+{
+  if (!stable_object_pub_ || !std::isfinite(range_m) || range_m <= 0.0) {
+    return;
+  }
+
+  bool have_info = false;
+  double fx = 0.0;
+  double fy = 0.0;
+  double cx = 0.0;
+  double cy = 0.0;
+  int camera_width = 0;
+  int camera_height = 0;
+  std::string frame_id;
+  {
+    std::lock_guard<std::mutex> lock(camera_info_mutex_);
+    have_info = have_camera_info_;
+    fx = fx_;
+    fy = fy_;
+    cx = camera_cx_;
+    cy = camera_cy_;
+    camera_width = camera_width_;
+    camera_height = camera_height_;
+    frame_id = camera_frame_id_;
+  }
+  if (!have_info || fx <= 1.0 || fy <= 1.0) {
+    return;
+  }
+  if (frame_id.empty()) {
+    frame_id = arm_command_frame_id_;
+  }
+
+  const double u = static_cast<double>(bbox.x) + 0.5 * static_cast<double>(bbox.width);
+  const double v = static_cast<double>(bbox.y) + 0.5 * static_cast<double>(bbox.height);
+  const double camera_width_f = static_cast<double>(
+    camera_width > 0 ? camera_width : image_size.width);
+  const double camera_height_f = static_cast<double>(
+    camera_height > 0 ? camera_height : image_size.height);
+  const double image_width = static_cast<double>(std::max(1, image_size.width));
+  const double image_height = static_cast<double>(std::max(1, image_size.height));
+  const double scaled_u = u * camera_width_f / image_width;
+  const double scaled_v = v * camera_height_f / image_height;
+
+  geometry_msgs::msg::PointStamped msg;
+  msg.header.stamp = stamp.nanoseconds() == 0 ? now() : stamp;
+  msg.header.frame_id = frame_id;
+  msg.point.z = range_m;
+  msg.point.x = (scaled_u - cx) * range_m / fx;
+  msg.point.y = (scaled_v - cy) * range_m / fy;
+  stable_object_pub_->publish(msg);
 }
 
 void CsrtIbvsNode::publishStop(bool force)

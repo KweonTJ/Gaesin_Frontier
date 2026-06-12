@@ -77,6 +77,13 @@ def generate_launch_description():
     auto_init_box_center_weight = LaunchConfiguration("auto_init_box_center_weight")
     auto_init_box_area_weight = LaunchConfiguration("auto_init_box_area_weight")
     auto_init_box_depth_weight = LaunchConfiguration("auto_init_box_depth_weight")
+    auto_init_depth_first_front_bbox = LaunchConfiguration("auto_init_depth_first_front_bbox")
+    auto_init_require_depth_for_front_yolo = LaunchConfiguration(
+        "auto_init_require_depth_for_front_yolo")
+    auto_init_depth_yolo_iou_min = LaunchConfiguration("auto_init_depth_yolo_iou_min")
+    auto_init_yolo_as_assist_only = LaunchConfiguration("auto_init_yolo_as_assist_only")
+    auto_init_yolo_image_topic = LaunchConfiguration("auto_init_yolo_image_topic")
+    auto_init_yolo_image_max_age_s = LaunchConfiguration("auto_init_yolo_image_max_age_s")
     auto_init_yolo_model_path = LaunchConfiguration("auto_init_yolo_model_path")
     auto_init_yolo_confidence = LaunchConfiguration("auto_init_yolo_confidence")
     auto_init_yolo_imgsz = LaunchConfiguration("auto_init_yolo_imgsz")
@@ -134,6 +141,7 @@ def generate_launch_description():
             "lidar_port": lidar_port,
             "lidar_frame_id": lidar_frame_id,
             "move_to_stay_pose": move_to_stay_pose,
+            "stay_pose_joint_trajectory_topic": joint_trajectory_output_topic,
             "use_camera_driver_tf": use_camera_driver_tf,
             "use_eef_usb_camera": use_eef_usb_camera,
             "eef_usb_camera_parent": eef_usb_camera_parent,
@@ -248,22 +256,36 @@ def generate_launch_description():
             "box_center_weight": ParameterValue(auto_init_box_center_weight, value_type=float),
             "box_area_weight": ParameterValue(auto_init_box_area_weight, value_type=float),
             "box_depth_weight": ParameterValue(auto_init_box_depth_weight, value_type=float),
+            "depth_first_front_bbox": ParameterValue(
+                auto_init_depth_first_front_bbox, value_type=bool),
+            "require_depth_for_front_yolo": ParameterValue(
+                auto_init_require_depth_for_front_yolo, value_type=bool),
+            "depth_yolo_iou_min": ParameterValue(auto_init_depth_yolo_iou_min, value_type=float),
+            "yolo_as_assist_only": ParameterValue(auto_init_yolo_as_assist_only, value_type=bool),
+            "yolo_image_topic": auto_init_yolo_image_topic,
+            "yolo_image_max_age_s": ParameterValue(auto_init_yolo_image_max_age_s, value_type=float),
             "yolo_model_path": auto_init_yolo_model_path,
             "yolo_confidence": ParameterValue(auto_init_yolo_confidence, value_type=float),
             "yolo_imgsz": ParameterValue(auto_init_yolo_imgsz, value_type=int),
             "yolo_class_name": auto_init_yolo_class_name,
             "yolo_max_detections": ParameterValue(auto_init_yolo_max_detections, value_type=int),
-            "yolo_lock_target": False,
-            "yolo_min_accept_confidence": 0.05,
-            "yolo_locked_min_accept_confidence": 0.35,
+            "yolo_lock_target": True,
+            "yolo_min_accept_confidence": 0.12,
+            "yolo_locked_min_accept_confidence": 0.20,
             "yolo_max_center_jump_ratio": 0.08,
             "yolo_anchor_max_center_jump_ratio": 0.18,
             "yolo_min_reselect_iou": 0.10,
             "yolo_min_area_ratio_change": 0.50,
             "yolo_max_area_ratio_change": 1.80,
+            "yolo_lock_reset_after_misses": 0,
+            "yolo_center_score_weight": 0.30,
+            "yolo_area_score_weight": 0.35,
+            "bbox_padding_scale_x": 1.05,
+            "bbox_padding_scale_y": 1.05,
             "continuous_publish": True,
             "continuous_publish_period_s": 0.35,
             "reuse_last_bbox_on_loss": True,
+            "reuse_last_bbox_max_age_s": 1.0,
             "lock_first_bbox": False,
         }],
         condition=IfCondition(start_auto_init_bbox),
@@ -285,8 +307,8 @@ def generate_launch_description():
             "min_bbox_width_px": ParameterValue(auto_eef_init_min_bbox_width_px, value_type=float),
             "min_bbox_height_px": ParameterValue(auto_eef_init_min_bbox_height_px, value_type=float),
             "max_bbox_area_ratio": 0.98,
-            "min_bbox_aspect_ratio": 0.25,
-            "max_bbox_aspect_ratio": 1.20,
+            "min_bbox_aspect_ratio": 0.15,
+            "max_bbox_aspect_ratio": 3.00,
             "roi_min_x_ratio": ParameterValue(auto_eef_init_roi_min_x_ratio, value_type=float),
             "roi_max_x_ratio": ParameterValue(auto_eef_init_roi_max_x_ratio, value_type=float),
             "roi_min_y_ratio": ParameterValue(auto_eef_init_roi_min_y_ratio, value_type=float),
@@ -305,8 +327,7 @@ def generate_launch_description():
             "box_depth_band_m": ParameterValue(auto_init_box_depth_band_m, value_type=float),
             "box_min_fill_ratio": ParameterValue(auto_init_box_min_fill_ratio, value_type=float),
             "box_max_depth_std_m": ParameterValue(auto_init_box_max_depth_std_m, value_type=float),
-            "box_max_center_distance_ratio": ParameterValue(
-                auto_init_box_max_center_distance_ratio, value_type=float),
+            "box_max_center_distance_ratio": ParameterValue(auto_init_box_max_center_distance_ratio, value_type=float),
             "box_center_weight": ParameterValue(auto_init_box_center_weight, value_type=float),
             "box_area_weight": ParameterValue(auto_init_box_area_weight, value_type=float),
             "box_depth_weight": ParameterValue(auto_init_box_depth_weight, value_type=float),
@@ -323,9 +344,14 @@ def generate_launch_description():
             "yolo_min_reselect_iou": 0.00,
             "yolo_min_area_ratio_change": 0.20,
             "yolo_max_area_ratio_change": 3.50,
+            "yolo_lock_reset_after_misses": 2,
+            "yolo_center_score_weight": 0.60,
+            "yolo_area_score_weight": 0.15,
+            "bbox_padding_scale_x": 1.10,
+            "bbox_padding_scale_y": 1.05,
             "continuous_publish": True,
             "continuous_publish_period_s": 0.35,
-            "reuse_last_bbox_on_loss": True,
+            "reuse_last_bbox_on_loss": False,
             "reuse_last_bbox_max_age_s": 1.0,
             "lock_first_bbox": False,
         }],
@@ -421,7 +447,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "eef_usb_camera_rpy",
-            default_value="0.0 0.0 0.0",
+            default_value="0.0 1.57079633 0.0",
             description="End-effector USB camera rotation relative to parent.",
         ),
         DeclareLaunchArgument(
@@ -503,7 +529,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "start_domain_bridge",
-            default_value="true",
+            default_value="false",
             description="Leader default starts the leader-to-follower domain bridge.",
         ),
         DeclareLaunchArgument(
@@ -519,12 +545,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "auto_init_bbox_image_topic",
             default_value="/camera/color/image_raw",
-            description="Front Astra image topic used for automatic primary box detection.",
+            description="Front Astra depth topic used for depth-first primary box detection.",
         ),
         DeclareLaunchArgument(
             "auto_init_alternate_image_topics",
             default_value="/camera/rgb/image_raw,/camera/image_raw,/camera/color/image",
-            description="Comma-separated fallback image topics for automatic primary box detection.",
+            description="Comma-separated fallback depth topics for automatic primary box detection.",
         ),
         DeclareLaunchArgument(
             "auto_init_bbox_topic",
@@ -549,7 +575,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "auto_init_color_mode",
             default_value="yolo",
-            description="Detection mode for the initial bbox detector.",
+            description="Detection mode for the initial front bbox detector. depth_first_front_bbox uses depth components plus YOLO IoU validation; auto_init_color_mode:=yolo keeps YOLO-only mode.",
         ),
         DeclareLaunchArgument(
             "auto_init_min_mask_pixels",
@@ -568,7 +594,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_max_bbox_area_ratio",
-            default_value="0.65",
+            default_value="0.35",
             description="Maximum bbox area ratio allowed for automatic YOLO box detection.",
         ),
         DeclareLaunchArgument(
@@ -578,7 +604,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_init_max_bbox_aspect_ratio",
-            default_value="3.0",
+            default_value="0.85",
             description="Maximum bbox width/height ratio allowed for automatic box detection.",
         ),
         DeclareLaunchArgument(
@@ -687,6 +713,36 @@ def generate_launch_description():
             description="Weight for box candidate depth flatness.",
         ),
         DeclareLaunchArgument(
+            "auto_init_depth_first_front_bbox",
+            default_value="false",
+            description="Use front depth component as the primary bbox and validate it against YOLO when available.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_require_depth_for_front_yolo",
+            default_value="false",
+            description="Block YOLO-only front bbox publishing unless auto_init_color_mode:=yolo is explicitly selected.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_depth_yolo_iou_min",
+            default_value="0.30",
+            description="Minimum IoU required between the front depth bbox and scaled YOLO bbox.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_yolo_as_assist_only",
+            default_value="true",
+            description="Keep YOLO as a validator/assist signal in depth-first mode instead of publishing YOLO bbox directly.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_yolo_image_topic",
+            default_value="/camera/color/image_raw",
+            description="RGB image topic used for YOLO validation while the front detector subscribes to depth.",
+        ),
+        DeclareLaunchArgument(
+            "auto_init_yolo_image_max_age_s",
+            default_value="0.75",
+            description="Maximum age of the RGB YOLO assist frame used for depth-first IoU validation.",
+        ),
+        DeclareLaunchArgument(
             "auto_init_yolo_model_path",
             default_value=PathJoinSubstitution([
                 FindPackageShare("mp_control"),
@@ -762,17 +818,17 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "auto_eef_init_roi_min_x_ratio",
-            default_value="0.05",
+            default_value="0.10",
             description="Left boundary of the EEF automatic detection ROI as an image-width ratio.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_roi_max_x_ratio",
-            default_value="0.98",
+            default_value="0.90",
             description="Right boundary of the EEF automatic detection ROI as an image-width ratio.",
         ),
         DeclareLaunchArgument(
             "auto_eef_init_roi_min_y_ratio",
-            default_value="0.10",
+            default_value="0.00",
             description="Top boundary of the EEF automatic detection ROI as an image-height ratio.",
         ),
         DeclareLaunchArgument(

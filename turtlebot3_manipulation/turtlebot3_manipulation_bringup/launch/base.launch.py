@@ -124,6 +124,14 @@ def generate_launch_description():
         )
     )
 
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            'stay_pose_joint_trajectory_topic',
+            default_value='/arm_controller/joint_trajectory',
+            description='JointTrajectory topic used by the startup stay-pose command.'
+        )
+    )
+
     start_rviz = LaunchConfiguration('start_rviz')
     prefix = LaunchConfiguration('prefix')
     use_sim = LaunchConfiguration('use_sim')
@@ -135,6 +143,7 @@ def generate_launch_description():
     eef_usb_camera_xyz = LaunchConfiguration('eef_usb_camera_xyz')
     eef_usb_camera_rpy = LaunchConfiguration('eef_usb_camera_rpy')
     move_to_stay_pose = LaunchConfiguration('move_to_stay_pose')
+    stay_pose_joint_trajectory_topic = LaunchConfiguration('stay_pose_joint_trajectory_topic')
 
     urdf_file = Command(
         [
@@ -265,7 +274,7 @@ def generate_launch_description():
     stay_pose_msg = (
         '{joint_names: [joint1, joint2, joint3, joint4], '
         'points: [{positions: [0.104311, 0.027612, -0.001534, -1.638291], '
-        'time_from_start: {sec: 2}}]}'
+        'time_from_start: {sec: 3}}]}'
     )
 
     move_arm_to_stay_pose = ExecuteProcess(
@@ -274,7 +283,7 @@ def generate_launch_description():
             'topic',
             'pub',
             '--once',
-            '/arm_controller/joint_trajectory',
+            stay_pose_joint_trajectory_topic,
             'trajectory_msgs/msg/JointTrajectory',
             stay_pose_msg,
         ],
