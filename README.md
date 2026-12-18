@@ -1,4 +1,4 @@
-# Gaesin Frontier - Smart Factory Automation System
+# Smart Factory Automation System
 
 이동형 매니퓰레이터(TurtleBot3 + OpenManipulator)와 고정형 매니퓰레이터(MiRobot), 컨베이어 벨트를 ROS 2로 통합하여 주문 접수부터 충진·포장·배송까지 자동으로 수행하는 스마트 팩토리 공정 시스템입니다.
 
