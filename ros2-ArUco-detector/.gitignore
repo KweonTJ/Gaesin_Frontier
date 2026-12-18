@@ -1,0 +1,24 @@
+# ROS / colcon build artifacts
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.pyc
+
+# C/C++ build files
+*.o
+*.out
+*.so
+
+# Editor
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Temporary files
+*.swp
+*.tmp
